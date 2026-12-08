@@ -450,7 +450,7 @@ export function parse_nat_jump_chains(raw) {
 	let chains = [];
 	let seen = {};
 	for (let line in split(raw || '', '\n')) {
-		let m = match(line, /\bjump\s+((?:src|dst)nat_[A-Za-z0-9_.-]+)/);
+		let m = match(line, /\bjump\s+((src|dst)nat_[A-Za-z0-9_.-]+)/);
 		if (m && !seen[m[1]]) {
 			seen[m[1]] = true;
 			push(chains, m[1]);
