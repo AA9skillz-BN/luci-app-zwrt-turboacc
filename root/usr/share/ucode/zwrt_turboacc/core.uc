@@ -10,13 +10,21 @@
 import * as fs from 'fs';
 import * as uci from 'uci';
 
-export const VERSION = '1.1.0';
+export const VERSION = '1.1.1';
 const CONFIG = 'turboacc';
 const SECTION = 'config';
 const FWCONFIG = 'firewall';
 const FWDEFAULTS = '@defaults[0]';
 const NETCONFIG = 'network';
 const NETGLOBALS = '@globals[0]';
+
+const NFT_CACHE_TTL = 3;
+let _nftCache = { ts: 0, data: null };
+let _fcModesCache = null;
+
+function invalidate_nft_cache() {
+	_nftCache = { ts: 0, data: null };
+}
 
 const HNAT = '/sys/kernel/debug/hnat';
 const NSS_CONF = '/etc/nss.conf';
@@ -401,10 +409,15 @@ function cca_value(value, available) {
 }
 
 function fullcone_modes(caps) {
+	if (length(sys_root()) == 0 && _fcModesCache != null)
+		return _fcModesCache;
 	let nft_mod = module_available('nft_fullcone');
 	let nft = caps.fullcone && (nft_mod || nft_probe('fullcone'));
 	let broadcom = caps.fullcone && !nft_mod && nft_probe('masquerade fullcone');
-	return { nft: nft, broadcom: broadcom };
+	let res = { nft: nft, broadcom: broadcom };
+	if (length(sys_root()) == 0)
+		_fcModesCache = res;
+	return res;
 }
 
 export function parse_flowtables(raw) {
@@ -460,32 +473,60 @@ export function parse_nat_jump_chains(raw) {
 }
 
 export function inspect_nftables() {
-	let nft = nft_bin();
-	let ft_raw = run_out(nft ? (nft + ' list flowtables 2>/dev/null') : '', '/tmp/zwrt-ta-mock-flowtables');
-	let tb_raw = run_out(nft ? (nft + ' list tables 2>/dev/null') : '', '/tmp/zwrt-ta-mock-tables');
-	let nat_top_raw = run_out(
-		nft ? (nft + ' list chain inet fw4 srcnat 2>/dev/null; ' + nft + ' list chain inet fw4 dstnat 2>/dev/null') : '',
-		'/tmp/zwrt-ta-mock-nat'
-	);
+	let is_mock = length(sys_root()) > 0;
+	let now = time();
+	if (!is_mock && _nftCache.data != null && (now - _nftCache.ts) <= NFT_CACHE_TTL)
+		return _nftCache.data;
 
-	// ImmortalWrt fw4 generates fullcone rules inside zone subchains (`srcnat_<zone>`, `dstnat_<zone>`)
-	let jump_chains = parse_nat_jump_chains(nat_top_raw);
+	let nft = nft_bin();
+	let ft_raw = '';
+	let tb_raw = '';
+	let nat_top_raw = '';
 	let nat_zones_raw = '';
-	let mocked_zones = read_raw('/tmp/zwrt-ta-mock-nat-zones');
-	if (mocked_zones != null) {
-		nat_zones_raw = mocked_zones;
-	} else if (nft && length(jump_chains) > 0 && length(sys_root()) == 0) {
-		let cmds = [];
-		for (let ch in jump_chains)
-			push(cmds, nft + ' list chain inet fw4 ' + ch + ' 2>/dev/null');
-		nat_zones_raw = run_out(join('; ', cmds), null);
+	let fwd_raw = '';
+
+	if (is_mock) {
+		ft_raw = run_out('', '/tmp/zwrt-ta-mock-flowtables');
+		tb_raw = run_out('', '/tmp/zwrt-ta-mock-tables');
+		nat_top_raw = run_out('', '/tmp/zwrt-ta-mock-nat');
+		let mocked_zones = read_raw('/tmp/zwrt-ta-mock-nat-zones');
+		if (mocked_zones != null)
+			nat_zones_raw = mocked_zones;
+		fwd_raw = run_out('', '/tmp/zwrt-ta-mock-forward');
+	} else if (nft) {
+		// Batch all read-only nft queries (including dynamic fw4 zone subchains) into 1 shell invocation
+		let batch_cmd =
+			"printf '===TA_FT===\\n'; " + nft + " list flowtables 2>/dev/null; " +
+			"printf '===TA_TB===\\n'; " + nft + " list tables 2>/dev/null; " +
+			"printf '===TA_NAT===\\n'; " +
+			"nat=$(" + nft + " list chain inet fw4 srcnat 2>/dev/null; " + nft + " list chain inet fw4 dstnat 2>/dev/null); " +
+			"printf '%s\\n' \"$nat\"; " +
+			"printf '===TA_NATZ===\\n'; " +
+			"for ch in $(printf '%s\\n' \"$nat\" | awk '{for(i=1;i<=NF;i++) if($i==\"jump\" && (index($(i+1),\"srcnat_\")==1 || index($(i+1),\"dstnat_\")==1)) print $(i+1)}' | sort -u); do " +
+			nft + " list chain inet fw4 \"$ch\" 2>/dev/null; done; " +
+			"printf '===TA_FWD===\\n'; " + nft + " list chain inet fw4 forward 2>/dev/null";
+		let batch = run_out(batch_cmd, null);
+		let sec = '';
+		let ft_lines = [], tb_lines = [], nat_lines = [], natz_lines = [], fwd_lines = [];
+		for (let line in split(batch || '', '\n')) {
+			if (line == '===TA_FT===') { sec = 'ft'; continue; }
+			if (line == '===TA_TB===') { sec = 'tb'; continue; }
+			if (line == '===TA_NAT===') { sec = 'nat'; continue; }
+			if (line == '===TA_NATZ===') { sec = 'natz'; continue; }
+			if (line == '===TA_FWD===') { sec = 'fwd'; continue; }
+			if (sec == 'ft') push(ft_lines, line);
+			else if (sec == 'tb') push(tb_lines, line);
+			else if (sec == 'nat') push(nat_lines, line);
+			else if (sec == 'natz') push(natz_lines, line);
+			else if (sec == 'fwd') push(fwd_lines, line);
+		}
+		ft_raw = join('\n', ft_lines);
+		tb_raw = join('\n', tb_lines);
+		nat_top_raw = join('\n', nat_lines);
+		nat_zones_raw = join('\n', natz_lines);
+		fwd_raw = join('\n', fwd_lines);
 	}
 	let nat_raw = (nat_top_raw || '') + '\n' + (nat_zones_raw || '');
-
-	let fwd_raw = run_out(
-		nft ? (nft + ' list chain inet fw4 forward 2>/dev/null') : '',
-		'/tmp/zwrt-ta-mock-forward'
-	);
 
 	let ft = parse_flowtables(ft_raw);
 	let tables = [];
@@ -517,7 +558,7 @@ export function inspect_nftables() {
 	let offload_idx = index(fwd_raw || '', 'flow offload @ft');
 	let proxy_bypass_live = (bypass_idx >= 0) && (offload_idx < 0 || bypass_idx < offload_idx);
 
-	return {
+	let result = {
 		flowtable_present: ft.present,
 		hw_offload_flag: ft.hw_offload_flag,
 		flowtable_devices: ft.devices,
@@ -527,6 +568,9 @@ export function inspect_nftables() {
 		fullcone_zones: fc_zones,
 		proxy_bypass_live: proxy_bypass_live
 	};
+	if (!is_mock)
+		_nftCache = { ts: now, data: result };
+	return result;
 }
 
 function read_mem_mib() {
@@ -1186,6 +1230,7 @@ export function apply(force_fw_reload) {
 
 	commit_firewall(desired, !!force_fw_reload || bypass_changed);
 	apply_sysctl(desired.tcpcca ?? settings.tcpcca, settings.default_qdisc, settings.conntrack_max);
+	invalidate_nft_cache();
 
 	return {
 		ok: true,
@@ -1213,6 +1258,7 @@ export function stop() {
 		desired.fullcone6 = '0';
 
 	commit_firewall(desired, bypass_changed);
+	invalidate_nft_cache();
 	return 0;
 }
 
@@ -1597,6 +1643,7 @@ export function sync_from_firewall() {
 	c.set(CONFIG, SECTION, 'preset', 'custom');
 	c.set(CONFIG, SECTION, 'initialized', '1');
 	c.commit(CONFIG);
+	invalidate_nft_cache();
 
 	return { ok: true, summary: build_summary() };
 }

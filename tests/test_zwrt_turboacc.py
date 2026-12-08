@@ -67,6 +67,13 @@ class PackageContractTests(unittest.TestCase):
         self.assertIn(".zta-page", css_text)
         self.assertIn("background-repeat: no-repeat;", css_text)
         self.assertIn("white-space: nowrap;", css_text)
+        js_text = js_path.read_text(encoding="utf-8")
+        self.assertIn("zwrt.turboacc.snapshot.v1", js_text)
+        self.assertIn("typeof sessionStorage", js_text)
+        core_text = (REPO / "root/usr/share/ucode/zwrt_turboacc/core.uc").read_text(encoding="utf-8")
+        self.assertIn("invalidate_nft_cache", core_text)
+        self.assertIn("===TA_FT===", core_text)
+        self.assertNotIn("(?:", core_text, "ucode uses POSIX ERE; PCRE non-capturing groups fail")
 
         if NODE:
             syn = subprocess.run([NODE, "--check", str(js_path)], text=True, capture_output=True)

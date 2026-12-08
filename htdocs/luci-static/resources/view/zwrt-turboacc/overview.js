@@ -45,6 +45,32 @@ var DEFAULT_PRESETS = {
 	}
 };
 
+var TA_CACHE_KEY = 'zwrt.turboacc.snapshot.v1';
+var TA_CACHE_TTL_MS = 180000;
+
+function readTaCache() {
+	if (typeof sessionStorage === 'undefined')
+		return null;
+	try {
+		var raw = sessionStorage.getItem(TA_CACHE_KEY);
+		if (!raw) return null;
+		var obj = JSON.parse(raw);
+		if (!obj || !obj.ts || (Date.now() - obj.ts) > TA_CACHE_TTL_MS || !obj.data || !obj.data.features)
+			return null;
+		return obj.data;
+	} catch (e) {
+		return null;
+	}
+}
+
+function writeTaCache(data) {
+	if (typeof sessionStorage === 'undefined' || !data || !data.features)
+		return;
+	try {
+		sessionStorage.setItem(TA_CACHE_KEY, JSON.stringify({ ts: Date.now(), data: data }));
+	} catch (e) {}
+}
+
 function injectCss() {
 	if (typeof document === 'undefined' || !document.head)
 		return;
@@ -53,7 +79,7 @@ function injectCss() {
 	document.head.appendChild(E('link', {
 		'rel': 'stylesheet',
 		'data-zwrt-turboacc-css': '1',
-		'href': L.resource('view/zwrt-turboacc/overview.css')
+		'href': L.resource('view/zwrt-turboacc/overview.css') + '?v=1.1.1'
 	}));
 }
 
@@ -168,11 +194,20 @@ function cloneCfg(cfg) {
 return view.extend({
 	load: function() {
 		injectCss();
-		return callSummary().catch(function() { return {}; });
+		var cached = readTaCache();
+		if (cached)
+			return Promise.resolve({ _fromCache: true, data: cached });
+		return callSummary().then(function(res) {
+			if (res && res.features) writeTaCache(res);
+			return { _fromCache: false, data: res || {} };
+		}).catch(function() {
+			return { _fromCache: false, data: {} };
+		});
 	},
 
 	render: function(initial) {
-		var summary = initial || {};
+		var fromCache = !!(initial && initial._fromCache);
+		var summary = (initial && initial._fromCache !== undefined) ? (initial.data || {}) : (initial || {});
 		var activeTab = 'console';
 		var draft = cloneCfg(summary.config);
 		var draftDirty = false;
@@ -812,6 +847,8 @@ return view.extend({
 			if (!data)
 				return;
 			summary = data;
+			if (data.features)
+				writeTaCache(data);
 			var f = data.features || {};
 			var st = data.status || {};
 			var env = data.environment || {};
@@ -1028,6 +1065,13 @@ return view.extend({
 		}, 5);
 
 		applySummary(summary);
+		if (fromCache) {
+			/* SWR 缓存首帧秒出后，异步校准最新内核加速状态 */
+			callSummary().then(function(latest) {
+				if (latest && latest.features)
+					applySummary(latest);
+			}).catch(function() {});
+		}
 
 		return E('div', { 'class': 'zta-page' }, [
 			topbar,
