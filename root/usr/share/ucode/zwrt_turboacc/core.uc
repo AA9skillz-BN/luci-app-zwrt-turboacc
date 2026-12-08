@@ -98,14 +98,14 @@ function write_text(path, value) {
 	return fs.writefile(sp(path), value) != null;
 }
 
+function has_path(path) {
+	return fs.access(sp(path)) != null;
+}
+
 function remove_file(path) {
 	if (!has_path(path))
 		return false;
 	return fs.unlink(sp(path)) == true;
-}
-
-function has_path(path) {
-	return fs.access(sp(path)) != null;
 }
 
 function kernel_release() {
@@ -1307,35 +1307,6 @@ export function detect_uci_drift(c, cfg, caps, features) {
 	return drifts;
 }
 
-export function sync_from_firewall() {
-	let c = uci.cursor();
-	if (c.get(FWCONFIG, FWDEFAULTS) == null)
-		return { ok: false, error: '未找到 /etc/config/firewall 默认配置节' };
-
-	let features = detect();
-	ensure_section(c);
-
-	let sw = boolval(c.get(FWCONFIG, FWDEFAULTS, 'flow_offloading'));
-	let hw = boolval(c.get(FWCONFIG, FWDEFAULTS, 'flow_offloading_hw'));
-	let fc = c.get(FWCONFIG, FWDEFAULTS, 'fullcone');
-	let fc6 = boolval(c.get(FWCONFIG, FWDEFAULTS, 'fullcone6'));
-
-	c.set(CONFIG, SECTION, 'fastpath', sw ? 'flow_offloading' : 'disabled');
-	c.set(CONFIG, SECTION, 'fastpath_fo_hw', (sw && hw) ? '1' : '0');
-	c.set(CONFIG, SECTION, 'fastpath_fo_hw_applied', (sw && hw) ? '1' : '0');
-	if (boolval(fc)) {
-		c.set(CONFIG, SECTION, 'fullcone', features.fullcone_nft ? '1' : (features.fullcone_broadcom ? '2' : '0'));
-	} else {
-		c.set(CONFIG, SECTION, 'fullcone', '0');
-	}
-	c.set(CONFIG, SECTION, 'fullcone6', fc6 ? '1' : '0');
-	c.set(CONFIG, SECTION, 'preset', 'custom');
-	c.set(CONFIG, SECTION, 'initialized', '1');
-	c.commit(CONFIG);
-
-	return { ok: true, summary: build_summary() };
-}
-
 export function status(nft_override) {
 	let c = uci.cursor();
 	let nft_info = nft_override || inspect_nftables();
@@ -1599,6 +1570,35 @@ export function build_summary() {
 			irqbalance: st.irqbalance
 		}
 	};
+}
+
+export function sync_from_firewall() {
+	let c = uci.cursor();
+	if (c.get(FWCONFIG, FWDEFAULTS) == null)
+		return { ok: false, error: '未找到 /etc/config/firewall 默认配置节' };
+
+	let features = detect();
+	ensure_section(c);
+
+	let sw = boolval(c.get(FWCONFIG, FWDEFAULTS, 'flow_offloading'));
+	let hw = boolval(c.get(FWCONFIG, FWDEFAULTS, 'flow_offloading_hw'));
+	let fc = c.get(FWCONFIG, FWDEFAULTS, 'fullcone');
+	let fc6 = boolval(c.get(FWCONFIG, FWDEFAULTS, 'fullcone6'));
+
+	c.set(CONFIG, SECTION, 'fastpath', sw ? 'flow_offloading' : 'disabled');
+	c.set(CONFIG, SECTION, 'fastpath_fo_hw', (sw && hw) ? '1' : '0');
+	c.set(CONFIG, SECTION, 'fastpath_fo_hw_applied', (sw && hw) ? '1' : '0');
+	if (boolval(fc)) {
+		c.set(CONFIG, SECTION, 'fullcone', features.fullcone_nft ? '1' : (features.fullcone_broadcom ? '2' : '0'));
+	} else {
+		c.set(CONFIG, SECTION, 'fullcone', '0');
+	}
+	c.set(CONFIG, SECTION, 'fullcone6', fc6 ? '1' : '0');
+	c.set(CONFIG, SECTION, 'preset', 'custom');
+	c.set(CONFIG, SECTION, 'initialized', '1');
+	c.commit(CONFIG);
+
+	return { ok: true, summary: build_summary() };
 }
 
 export function validate_and_apply_config(patch) {
