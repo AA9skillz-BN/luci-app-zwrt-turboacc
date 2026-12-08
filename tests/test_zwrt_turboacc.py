@@ -36,7 +36,7 @@ class PackageContractTests(unittest.TestCase):
         entry = acl["luci-app-zwrt-turboacc"]
         for m in ("summary", "getSystemFeatures", "getStatus"):
             self.assertIn(m, entry["read"]["ubus"]["luci.zwrt_turboacc"])
-        for m in ("apply_config", "apply_preset", "reload_rules", "reset_defaults"):
+        for m in ("apply_config", "apply_preset", "reload_rules", "reset_defaults", "sync_from_firewall"):
             self.assertIn(m, entry["write"]["ubus"]["luci.zwrt_turboacc"])
         self.assertIn("getStatus", entry["read"]["ubus"]["luci.turboacc"])
 
@@ -152,19 +152,26 @@ fullcone: [ "bool", "0" ],
 fullcone6: [ "bool", "0" ],
 flow_offloading: [ "bool", "0" ],
 flow_offloading_hw: [ "bool", "0" ],
+for (let position in [ 'ruleset-pre', 'ruleset-post' ]) {}
 ''')
         write_lf(root / "usr/sbin/nft", "nft\n")
         write_lf(root / "var/run/fw4.state", "1\n")
         write_lf(root / "lib/modules/6.18.60/nft_fullcone.ko", "ko\n")
         write_lf(root / "lib/modules/6.18.60/tcp_bbr.ko", "ko\n")
+        write_lf(root / "lib/modules/6.18.60/sch_fq.ko", "ko\n")
         write_lf(root / "proc/sys/net/ipv4/tcp_available_congestion_control", "reno cubic\n")
         write_lf(root / "proc/sys/net/ipv4/tcp_congestion_control", "cubic\n")
+        write_lf(root / "proc/sys/net/core/default_qdisc", "pfifo_fast\n")
+        write_lf(root / "proc/meminfo", "MemTotal:         501248 kB\n")
         write_lf(root / "proc/sys/net/netfilter/nf_conntrack_count", "120\n")
         write_lf(root / "proc/sys/net/netfilter/nf_conntrack_max", "65536\n")
         write_lf(root / "sys/module/mt7915e/parameters/wed_enable", "N\n")
         write_lf(root / "etc/modules.d/mt7915e", "mt7915e wed_enable=N\n")
         write_lf(root / "etc/init.d/packet_steering", "#!/bin/sh\n")
         write_lf(root / "usr/libexec/network/packet-steering.uc", "ok\n")
+        write_lf(root / "sys/kernel/debug/mtk_ppe/entries", "0001 BND IPv4 5T\n0002 BND IPv4 5T\n0003 UNB IPv4 5T\n")
+        write_lf(root / "sys/class/net/eth0/device/uevent", "DRIVER=mtk_soc_eth\n")
+        write_lf(root / "sys/class/net/eth2/device/uevent", "DRIVER=cdc_ncm\n")
         (root / "sys/class/net/openbox-tun").mkdir(parents=True, exist_ok=True)
         write_lf(root / "tmp/zwrt-ta-mock-flowtables", '''
 table inet fw4 {
@@ -176,7 +183,17 @@ table inet fw4 {
 }
 ''')
         write_lf(root / "tmp/zwrt-ta-mock-tables", "table inet fw4\ntable inet openbox\ntable inet sing-box\n")
-        write_lf(root / "tmp/zwrt-ta-mock-nat", 'meta nfproto ipv4 fullcone comment "!fw4"\n')
+        write_lf(root / "tmp/zwrt-ta-mock-nat", 'oifname "eth2" jump srcnat_wan\n')
+        write_lf(
+            root / "tmp/zwrt-ta-mock-nat-zones",
+            'meta nfproto ipv4 fullcone comment "!fw4: Handle wan IPv4 fullcone NAT srcnat traffic"\n'
+            'meta nfproto ipv6 fullcone comment "!fw4: Handle wan IPv6 fullcone NAT srcnat traffic"\n',
+        )
+        write_lf(
+            root / "tmp/zwrt-ta-mock-forward",
+            'ct state established,related meta mark != 0 accept comment "!zwrt-ta: Bypass offload for meta-marked proxy flows"\n'
+            'meta l4proto { tcp, udp } flow offload @ft\n',
+        )
 
     def test_immortalwrt_fw4_nftables_truth_proxy_conflict_wed_and_presets(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -213,44 +230,83 @@ assert(index(sum.features.cca, 'bbr') >= 0);
 assert(sum.status.cca == 'bbr');
 assert(index(commands, 'modprobe tcp_bbr 2>/dev/null') >= 0);
 
-// 2. Honest nftables hardware fallback detection (requested hw=1, but flowtable lacks `flags offload`)
+// 2. Honest nftables hardware fallback detection + zone subchain Full-Cone + PPE + driver attribution
 assert(sum.status.engine == 'flow_offloading');
 assert(sum.status.hw == false && sum.status.hw_requested == true && sum.status.hw_fallback == true);
 assert(length(sum.status.flowtable_devices) == 4);
-assert(sum.status.fullcone == 'nft');
+assert(length(sum.status.hw_unsupported_devices) == 1 && sum.status.hw_unsupported_devices[0].name == 'eth2');
+assert(sum.status.fullcone == 'nft' && sum.status.fullcone6 == true);
+assert(index(sum.status.fullcone_zones, 'wan') >= 0);
+assert(sum.status.proxy_bypass_live == true);
+assert(sum.status.mtk_ppe.available == true && sum.status.mtk_ppe.bound == 2 && sum.status.mtk_ppe.total == 3);
 assert(sum.status.conntrack.count == 120 && sum.status.conntrack.max == 65536);
+assert(sum.status.sysctl_persisted == true);
+assert(index(read_raw('/etc/sysctl.d/90-zwrt-turboacc.conf'), 'net.ipv4.tcp_congestion_control=bbr') >= 0);
 
-// 3. Proxy conflict detected (openbox + sing-box + openbox-tun + hw offload)
+// 3. Proxy conflict (TUN + TProxy) + BBR qdisc pacing advisory + eth2 fallback attribution
 assert(sum.environment.proxy_active == true);
+assert(sum.environment.proxy_modes.has_tun == true && sum.environment.proxy_modes.has_tproxy == true);
 let has_proxy_warn = false;
 let has_fallback_info = false;
+let has_bbr_qdisc = false;
 for (let c in sum.conflicts) {
 	if (c.code == 'proxy_hw_offload') has_proxy_warn = true;
-	if (c.code == 'hw_offload_fallback') has_fallback_info = true;
+	if (c.code == 'hw_offload_fallback' && index(c.detail, 'eth2') >= 0) has_fallback_info = true;
+	if (c.code == 'bbr_qdisc_pacing') has_bbr_qdisc = true;
 }
-assert(has_proxy_warn && has_fallback_info);
+assert(has_proxy_warn && has_fallback_info && has_bbr_qdisc);
 
 // 4. Legacy ucitrack duplicate removed
 assert(store.ucitrack.dup == null);
 
-// 5. Apply proxy_compat preset -> disables hw offload, enables all-CPU packet_steering=2 + RFS=128
+// 5. Apply proxy_compat preset -> disables hw offload, enables proxy_bypass + fq_codel + all-CPU packet_steering=2
 let pr = apply_preset_by_id('proxy_compat');
 assert(pr.ok == true);
 assert(store.turboacc.config.fastpath == 'flow_offloading');
 assert(store.turboacc.config.fastpath_fo_hw == '0');
+assert(store.turboacc.config.proxy_bypass == '1');
+assert(store.turboacc.config.default_qdisc == 'fq_codel');
+assert(has_path('/usr/share/nftables.d/ruleset-post/90-zwrt-turboacc-proxy-bypass.nft'));
+assert(index(read_raw('/etc/sysctl.d/90-zwrt-turboacc.conf'), 'net.core.default_qdisc=fq_codel') >= 0);
 assert(store.network['@globals[0]'].packet_steering == '2');
 assert(store.network['@globals[0]'].steering_flows == '128');
 assert(index(commands, '/etc/init.d/packet_steering reload >/dev/null 2>&1') >= 0);
 
-// 6. Enable WED -> persists to /etc/modules.d/mt7915e and honestly flags wed_reboot_required
-let wr = validate_and_apply_config({ fastpath: 'flow_offloading', fastpath_fo_hw: true, fastpath_mh_eth_hnat_wed: true, tcpcca: 'bbr' });
+// 6. Dual-source UCI drift detection + sync_from_firewall()
+store.firewall['@defaults[0]'].flow_offloading = '0';
+let drift_sum = build_summary();
+assert(length(drift_sum.drifts) >= 1);
+let has_drift = false;
+for (let c in drift_sum.conflicts) {
+	if (c.code == 'uci_drift') has_drift = true;
+}
+assert(has_drift);
+let sr = sync_from_firewall();
+assert(sr.ok == true && store.turboacc.config.fastpath == 'disabled');
+assert(length(sr.summary.drifts) == 0);
+
+// 7. Enable WED + conntrack_max -> persists /etc/modules.d/mt7915e, sysctl.d & wed_no_bridger advisory
+let wr = validate_and_apply_config({ fastpath: 'flow_offloading', fastpath_fo_hw: true, fastpath_mh_eth_hnat_wed: true, tcpcca: 'bbr', default_qdisc: 'fq', conntrack_max: 65536 });
 assert(wr.ok == true && wr.wed_reboot_required == true);
 assert(index(read_raw('/etc/modules.d/mt7915e'), 'wed_enable=Y') >= 0);
+assert(index(read_raw('/etc/sysctl.d/90-zwrt-turboacc.conf'), 'net.netfilter.nf_conntrack_max=65536') >= 0);
+let has_wed_bridger = false;
+for (let c in wr.summary.conflicts) {
+	if (c.code == 'wed_no_bridger') has_wed_bridger = true;
+}
+assert(has_wed_bridger);
 
-// 7. Reject invalid config inputs
+// 8. Reject invalid config inputs
 assert(validate_and_apply_config({ fastpath: 'evil;id' }).ok == false);
 assert(validate_and_apply_config({ tcpcca: 'nonexistent' }).ok == false);
+assert(validate_and_apply_config({ default_qdisc: 'bogus_qdisc' }).ok == false);
+assert(validate_and_apply_config({ conntrack_max: 999 }).ok == false);
 assert(validate_and_apply_config({ steering_flows: 99999 }).ok == false);
+
+// 9. stop() cleans up generated proxy-bypass nft & sysctl.d files
+stop();
+assert(!has_path('/usr/share/nftables.d/ruleset-post/90-zwrt-turboacc-proxy-bypass.nft'));
+assert(!has_path('/etc/sysctl.d/90-zwrt-turboacc.conf'));
 
 print('zwrt-turboacc core verified\n');
 ''')

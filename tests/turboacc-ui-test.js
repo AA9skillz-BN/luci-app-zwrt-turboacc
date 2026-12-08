@@ -22,7 +22,7 @@ assert(source.includes('ui.showModal('), 'overview.js must use ui.showModal for 
 assert(source.includes('luci.zwrt_turboacc'), 'overview.js must invoke luci.zwrt_turboacc');
 
 const fixtureSummary = {
-	version: '1.0.0',
+	version: '1.1.0',
 	features: {
 		target: 'mediatek/filogic',
 		arch: 'aarch64_cortex-a53',
@@ -32,6 +32,7 @@ const fixtureSummary = {
 		offloading: true,
 		offloading_hw: true,
 		offloading_hw_ipv6: false,
+		proxy_bypass: true,
 		engines: { flow_offloading: true, fast_classifier: false, shortcut_fe_cm: false, mediatek_hnat: false, qca_nss_ecm: false },
 		fullcone: true,
 		fullcone_boolean: true,
@@ -40,8 +41,12 @@ const fixtureSummary = {
 		fullcone6: true,
 		tcpcca: true,
 		cca: [ 'reno', 'cubic', 'bbr' ],
+		qdisc_supported: true,
+		qdiscs: [ 'fq_codel', 'fq' ],
 		wed: true,
 		wed_module: 'mt7915e',
+		bridger_installed: false,
+		irqbalance_installed: true,
 		packet_steering: true,
 		packet_steering_all_cpus: true
 	},
@@ -51,35 +56,61 @@ const fixtureSummary = {
 		hw_requested: true,
 		hw_fallback: true,
 		flowtable_devices: [ 'eth0', 'eth1', 'eth2', 'phy1-ap0' ],
+		flowtable_device_details: [
+			{ name: 'eth0', driver: 'mtk_soc_eth', hw_capable: true },
+			{ name: 'eth2', driver: 'cdc_ncm', hw_capable: false }
+		],
 		fullcone: 'nft',
 		fullcone6: false,
+		fullcone_zones: [ 'wan' ],
+		proxy_bypass_live: true,
 		cca: 'bbr',
+		qdisc: 'fq_codel',
+		sysctl_persisted: true,
 		running: true,
 		wed_kernel: false,
 		wed_boot: false,
 		wed_reboot_required: false,
+		mtk_ppe: { available: true, bound: 42, total: 128 },
+		bridger: { installed: false, running: false },
+		irqbalance: { installed: true, enabled: true, running: true },
 		packet_steering: '1',
 		steering_flows: 0,
-		conntrack: { count: 99, max: 63488, pct: 0 }
+		conntrack: { count: 99, max: 63488, pct: 0, recommended_max: 65536, mem_mib: 489 }
 	},
 	config: {
 		fastpath: 'flow_offloading',
 		fastpath_fo_hw: true,
 		fastpath_fo_hw_ipv6: true,
 		fastpath_mh_eth_hnat_wed: false,
+		proxy_bypass: true,
 		fullcone: '1',
 		fullcone6: false,
 		tcpcca: 'bbr',
+		default_qdisc: 'fq_codel',
+		conntrack_max: 65536,
 		packet_steering: '1',
 		steering_flows: 0,
 		preset: 'custom'
 	},
 	environment: {
-		proxies: [ { id: 'sing-box', name: 'sing-box', via: 'nft table sing-box' } ],
+		proxies: [
+			{ id: 'sing-box', name: 'sing-box', via: 'nft table sing-box', mode: 'tproxy' },
+			{ id: 'tun:openbox-tun', name: 'TUN 透明代理 (openbox-tun)', via: 'iface openbox-tun', mode: 'tun' }
+		],
 		proxy_active: true,
+		proxy_modes: { has_tun: true, has_tproxy: true },
 		sqm_active: false
 	},
 	conflicts: [
+		{
+			severity: 'warn',
+			code: 'uci_drift',
+			title: '检测到 TurboACC 与原生防火墙配置存在漂移',
+			detail: 'flow_offloading 不一致',
+			action_type: 'sync_firewall',
+			recommended_preset: null
+		},
 		{
 			severity: 'warn',
 			code: 'proxy_hw_offload',
@@ -93,7 +124,15 @@ const fixtureSummary = {
 		nft_tables: [ 'fw4', 'openbox', 'sing-box' ],
 		flowtable_present: true,
 		hw_offload_flag: false,
-		flowtable_devices: [ 'eth0', 'eth1', 'eth2', 'phy1-ap0' ]
+		flowtable_devices: [ 'eth0', 'eth1', 'eth2', 'phy1-ap0' ],
+		flowtable_device_details: [
+			{ name: 'eth0', driver: 'mtk_soc_eth', hw_capable: true },
+			{ name: 'eth2', driver: 'cdc_ncm', hw_capable: false }
+		],
+		proxy_bypass_live: true,
+		mtk_ppe: { available: true, bound: 42, total: 128 },
+		bridger: { installed: false, running: false },
+		irqbalance: { installed: true, enabled: true, running: true }
 	}
 };
 
@@ -169,7 +208,10 @@ function findAll(root, pred, out) {
 const sandbox = {
 	console, Promise, setTimeout, clearTimeout, Object, Array, Number, String, Math, JSON, parseInt,
 	E: makeNode,
-	L: { resource: function(p) { return '/luci-static/resources/' + p; } },
+	L: {
+		resource: function(p) { return '/luci-static/resources/' + p; },
+		url: function(p) { return '/cgi-bin/luci/' + p; }
+	},
 	document: {
 		head: makeNode('head'),
 		querySelector: function() { return null; },
@@ -213,6 +255,13 @@ assert.deepStrictEqual(Array.from(helpers.availableEngines({ offloading: true, e
 	const tabs = findAll(root, function(n) { return n.attrs && n.attrs['data-tab']; });
 	assert.strictEqual(tabs.length, 2, 'must render 2 tabs');
 
+	// Conflict banner sync-from-firewall button triggers sync_from_firewall RPC
+	const syncBtn = findAll(root, function(n) { return n.tagName === 'BUTTON' && n.textContent === '以防火墙为准同步'; })[0];
+	assert(syncBtn, 'UCI drift advisory must render sync-from-firewall button');
+	syncBtn.dispatch('click');
+	await new Promise(function(r) { setTimeout(r, 20); });
+	assert(rpcCalls.some(function(c) { return c.method === 'sync_from_firewall'; }), 'clicking sync button must invoke sync_from_firewall');
+
 	// Conflict banner recommended preset button triggers apply_preset('proxy_compat')
 	const recBtn = findAll(root, function(n) { return n.tagName === 'BUTTON' && n.textContent === '一键应用推荐预设'; })[0];
 	assert(recBtn, 'recommended preset button must render for proxy+hw conflict');
@@ -220,6 +269,10 @@ assert.deepStrictEqual(Array.from(helpers.availableEngines({ offloading: true, e
 	await new Promise(function(r) { setTimeout(r, 20); });
 	const presetCall = rpcCalls.find(function(c) { return c.method === 'apply_preset'; });
 	assert(presetCall && presetCall.args[0] === 'proxy_compat', 'clicking advisory button must call apply_preset(proxy_compat)');
+
+	// Diagnostics tab includes link to ZWRT nftables flow chart
+	const flowLink = findAll(root, function(n) { return n.tagName === 'A' && n.textContent.indexOf('nftables 流向图') >= 0; })[0];
+	assert(flowLink && flowLink.attrs.href === '/cgi-bin/luci/admin/status/nftables', 'diagnostics must link to admin/status/nftables');
 
 	// Reset defaults must confirm via ui.showModal before invoking RPC
 	const resetBtn = findAll(root, function(n) { return n.tagName === 'BUTTON' && n.textContent === '恢复出厂默认'; })[0];

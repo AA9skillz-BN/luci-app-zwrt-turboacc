@@ -53,6 +53,11 @@ return {
 					summary: core.build_summary()
 				};
 			}
+		},
+		sync_from_firewall: {
+			call: function() {
+				return core.sync_from_firewall();
+			}
 		}
 	},
 	'luci.turboacc': {

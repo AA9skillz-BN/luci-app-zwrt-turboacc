@@ -35,6 +35,10 @@ if (action == 'summary') {
 	print(sprintf('%.2J\n', core.build_summary()));
 	exit(0);
 }
+if (action == 'sync_firewall') {
+	print(sprintf('%.2J\n', core.sync_from_firewall()));
+	exit(0);
+}
 
-warn('Usage: main.uc <apply|reload|stop|defaults|detect|status|summary>\n');
+warn('Usage: main.uc <apply|reload|stop|defaults|detect|status|summary|sync_firewall>\n');
 exit(1);

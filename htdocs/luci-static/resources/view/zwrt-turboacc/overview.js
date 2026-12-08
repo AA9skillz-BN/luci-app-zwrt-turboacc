@@ -9,6 +9,7 @@ var callApplyConfig = rpc.declare({ object: 'luci.zwrt_turboacc', method: 'apply
 var callApplyPreset = rpc.declare({ object: 'luci.zwrt_turboacc', method: 'apply_preset', params: [ 'preset' ], expect: {} });
 var callReloadRules = rpc.declare({ object: 'luci.zwrt_turboacc', method: 'reload_rules', expect: {} });
 var callResetDefaults = rpc.declare({ object: 'luci.zwrt_turboacc', method: 'reset_defaults', expect: {} });
+var callSyncFromFirewall = rpc.declare({ object: 'luci.zwrt_turboacc', method: 'sync_from_firewall', expect: {} });
 
 var SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -30,7 +31,7 @@ var DEFAULT_PRESETS = {
 	proxy_compat: {
 		id: 'proxy_compat',
 		name: '代理兼容均衡',
-		desc: '推荐 · 软件分载（关硬件防旁路）+ Full-Cone + BBR + 全核分流，适配 OpenClash / sing-box / HomeProxy'
+		desc: '推荐 · 软件分载 + 代理标记旁路保护 + Full-Cone + BBR/fq_codel + 全核分流，适配 Open-Box / sing-box / OpenClash'
 	},
 	gaming_nat1: {
 		id: 'gaming_nat1',
@@ -152,9 +153,12 @@ function cloneCfg(cfg) {
 		fastpath_mh_eth_hnat: true,
 		fastpath_mh_eth_hnat_v6: true,
 		fastpath_mh_eth_hnat_wed: false,
+		proxy_bypass: false,
 		fullcone: '0',
 		fullcone6: false,
 		tcpcca: 'cubic',
+		default_qdisc: 'auto',
+		conntrack_max: 0,
 		packet_steering: '0',
 		steering_flows: 0,
 		preset: 'custom'
@@ -244,7 +248,7 @@ return view.extend({
 			E('div', { 'class': 'zta-kpi-grid' }, [
 				E('div', { 'class': 'zta-kpi' }, [ E('div', { 'class': 'zta-kpi-k' }, '转发流分载实态'), kpiEngineVal, kpiEngineSub ]),
 				E('div', { 'class': 'zta-kpi' }, [ E('div', { 'class': 'zta-kpi-k' }, 'Full-Cone NAT 实测'), kpiNatVal, kpiNatSub ]),
-				E('div', { 'class': 'zta-kpi' }, [ E('div', { 'class': 'zta-kpi-k' }, 'TCP 拥塞算法'), kpiCcaVal, kpiCcaSub ]),
+				E('div', { 'class': 'zta-kpi' }, [ E('div', { 'class': 'zta-kpi-k' }, 'TCP 拥塞与队列调度'), kpiCcaVal, kpiCcaSub ]),
 				E('div', { 'class': 'zta-kpi' }, [ E('div', { 'class': 'zta-kpi-k' }, '多核分流 / 连接追踪'), kpiPsVal, kpiPsSub ])
 			])
 		]);
@@ -267,6 +271,8 @@ return view.extend({
 		var swFoHw6 = makeSwitch(true, function(v) { draft.fastpath_fo_hw_ipv6 = v; draft.preset = 'custom'; markDirty(); });
 		var swWed = makeSwitch(false, function(v) { draft.fastpath_mh_eth_hnat_wed = v; draft.preset = 'custom'; markDirty(); });
 		var wedDescEl = E('div', { 'class': 'zta-form-desc' }, '开启联发科 Wi-Fi 6/7 无线硬件分载（自动持久化至 /etc/modules.d/）');
+		var swProxyBypass = makeSwitch(false, function(v) { draft.proxy_bypass = v; draft.preset = 'custom'; markDirty(); });
+		var proxyBypassDescEl = E('div', { 'class': 'zta-form-desc' }, '在 fw4 forward 链流分载前自动跳过带 meta/ct mark 的透明代理或策略路由连接');
 		var swFcBr = makeSwitch(true, function(v) { draft.fastpath_fc_br = v; draft.preset = 'custom'; markDirty(); });
 		var swFc6 = makeSwitch(true, function(v) { draft.fastpath_fc_ipv6 = v; draft.preset = 'custom'; markDirty(); });
 		var swMhEth = makeSwitch(true, function(v) { draft.fastpath_mh_eth_hnat = v; draft.preset = 'custom'; markDirty(); syncVisibility(); });
@@ -301,6 +307,14 @@ return view.extend({
 				wedDescEl
 			]),
 			E('div', { 'class': 'zta-form-ctrl' }, [ swWed.node ])
+		]);
+
+		var rowProxyBypass = E('div', { 'class': 'zta-form-row' }, [
+			E('div', { 'class': 'zta-form-info' }, [
+				E('div', { 'class': 'zta-form-title' }, '代理标记流自动旁路流分载'),
+				proxyBypassDescEl
+			]),
+			E('div', { 'class': 'zta-form-ctrl' }, [ swProxyBypass.node ])
 		]);
 
 		var rowFcBr = E('div', { 'class': 'zta-form-row' }, [
@@ -350,6 +364,7 @@ return view.extend({
 				rowFoHw,
 				rowFoHw6,
 				rowWed,
+				rowProxyBypass,
 				rowFcBr,
 				rowFc6,
 				rowMhEth,
@@ -357,10 +372,19 @@ return view.extend({
 			])
 		]);
 
-		// Controls — Right Card (Full-Cone NAT, TCP CCA & Packet Steering / RFS)
+		// Controls — Right Card (Full-Cone NAT, TCP CCA, Qdisc, Conntrack & Packet Steering / RFS)
 		var selFullcone = E('select', { 'class': 'zta-select' });
 		var swFullcone6 = makeSwitch(false, function(v) { draft.fullcone6 = v; draft.preset = 'custom'; markDirty(); });
 		var selCca = E('select', { 'class': 'zta-select' });
+		var selQdisc = E('select', { 'class': 'zta-select' });
+		var selCtMax = E('select', { 'class': 'zta-select' }, [
+			E('option', { 'value': '0' }, '系统默认 (不覆盖)'),
+			E('option', { 'value': '16384' }, '16,384（小内存）'),
+			E('option', { 'value': '32768' }, '32,768（均衡）'),
+			E('option', { 'value': '65536' }, '65,536（推荐代理/多设备）'),
+			E('option', { 'value': '131072' }, '131,072（大内存高并发）')
+		]);
+		var ctMaxDescEl = E('div', { 'class': 'zta-form-desc' }, '防止代理/BT 高并发导致连接表打满丢包，持久化写入 /etc/sysctl.d/');
 		var selPs = E('select', { 'class': 'zta-select' });
 		var selFlows = E('select', { 'class': 'zta-select' }, [
 			E('option', { 'value': '0' }, '默认关闭 (0)'),
@@ -371,6 +395,8 @@ return view.extend({
 
 		selFullcone.addEventListener('change', function() { draft.fullcone = selFullcone.value; draft.preset = 'custom'; markDirty(); });
 		selCca.addEventListener('change', function() { draft.tcpcca = selCca.value; draft.preset = 'custom'; markDirty(); });
+		selQdisc.addEventListener('change', function() { draft.default_qdisc = selQdisc.value; draft.preset = 'custom'; markDirty(); });
+		selCtMax.addEventListener('change', function() { draft.conntrack_max = parseInt(selCtMax.value, 10) || 0; draft.preset = 'custom'; markDirty(); });
 		selPs.addEventListener('change', function() { draft.packet_steering = selPs.value; draft.preset = 'custom'; markDirty(); syncVisibility(); });
 		selFlows.addEventListener('change', function() { draft.steering_flows = parseInt(selFlows.value, 10) || 0; draft.preset = 'custom'; markDirty(); });
 
@@ -393,9 +419,25 @@ return view.extend({
 		var rowCca = E('div', { 'class': 'zta-form-row' }, [
 			E('div', { 'class': 'zta-form-info' }, [
 				E('div', { 'class': 'zta-form-title' }, 'TCP 拥塞控制算法'),
-				E('div', { 'class': 'zta-form-desc' }, '自动发现并按需 modprobe 加载 tcp_bbr 等内核拥塞算法，优化弱网与高抖动吞吐')
+				E('div', { 'class': 'zta-form-desc' }, '自动发现并按需 modprobe 加载 tcp_bbr 等算法，写入 /etc/sysctl.d/ 持久化')
 			]),
 			E('div', { 'class': 'zta-form-ctrl' }, [ selCca ])
+		]);
+
+		var rowQdisc = E('div', { 'class': 'zta-form-row' }, [
+			E('div', { 'class': 'zta-form-info' }, [
+				E('div', { 'class': 'zta-form-title' }, '默认队列调度器 (default_qdisc)'),
+				E('div', { 'class': 'zta-form-desc' }, 'BBR 建议搭配 fq_codel 或 fq 发包平滑调度，显著改善弱网与 5G 抖动')
+			]),
+			E('div', { 'class': 'zta-form-ctrl' }, [ selQdisc ])
+		]);
+
+		var rowCtMax = E('div', { 'class': 'zta-form-row' }, [
+			E('div', { 'class': 'zta-form-info' }, [
+				E('div', { 'class': 'zta-form-title' }, 'Conntrack 连接追踪上限'),
+				ctMaxDescEl
+			]),
+			E('div', { 'class': 'zta-form-ctrl' }, [ selCtMax ])
 		]);
 
 		var rowPs = E('div', { 'class': 'zta-form-row' }, [
@@ -422,6 +464,8 @@ return view.extend({
 				rowFullcone,
 				rowFullcone6,
 				rowCca,
+				rowQdisc,
+				rowCtMax,
 				rowPs,
 				rowFlows
 			])
@@ -458,15 +502,21 @@ return view.extend({
 		// =====================================================================
 		var ftStatusPill = E('span', { 'class': 'zta-pill' }, '未激活');
 		var ftOffloadPill = E('span', { 'class': 'zta-pill' }, '—');
+		var ftBypassPill = E('span', { 'class': 'zta-pill' }, '未启用旁路');
 		var ftDevicesWall = E('div', { 'class': 'zta-chip-wall' });
 
 		var ctCountText = E('span', { 'class': 'zta-pill' }, '—');
 		var ctBarFill = E('div', { 'class': 'zta-bar-fill', 'style': 'width:0%;' });
+		var hwStackWall = E('div', { 'class': 'zta-chip-wall', 'style': 'margin-top:12px;' });
 
 		var envTablesWall = E('div', { 'class': 'zta-chip-wall' });
 		var envProxiesWall = E('div', { 'class': 'zta-chip-wall' });
 		var capGrid = E('div', { 'class': 'zta-cap-grid' });
 
+		var nftFlowLink = E('a', {
+			'class': 'zta-btn',
+			'href': (typeof L !== 'undefined' && typeof L.url === 'function') ? L.url('admin/status/nftables') : '#admin/status/nftables'
+		}, 'nftables 流向图 →');
 		var btnReload = E('button', { 'class': 'zta-btn zta-btn-primary', 'type': 'button' }, '重载防火墙与加速规则');
 		var btnReset = E('button', { 'class': 'zta-btn zta-btn-danger', 'type': 'button' }, '恢复出厂默认');
 
@@ -525,24 +575,25 @@ return view.extend({
 				E('div', { 'class': 'zta-card' }, [
 					E('div', { 'class': 'zta-sec-head' }, [
 						E('h3', { 'class': 'zta-sec-title' }, 'nftables flowtable 实态'),
-						E('div', { 'class': 'zta-actions' }, [ ftStatusPill, ftOffloadPill ])
+						E('div', { 'class': 'zta-actions' }, [ ftStatusPill, ftOffloadPill, ftBypassPill ])
 					]),
-					E('div', { 'class': 'zta-sec-sub', 'style': 'margin-bottom:10px;' }, '当前已纳入 `inet fw4 flowtable ft` 加速的物理/无线网卡：'),
+					E('div', { 'class': 'zta-sec-sub', 'style': 'margin-bottom:10px;' }, '当前纳入 `inet fw4 flowtable ft` 的接口及驱动硬件支持状态：'),
 					ftDevicesWall
 				]),
 				E('div', { 'class': 'zta-card' }, [
 					E('div', { 'class': 'zta-sec-head' }, [
-						E('h3', { 'class': 'zta-sec-title' }, 'Conntrack 连接追踪负载'),
+						E('h3', { 'class': 'zta-sec-title' }, 'Conntrack 与系统硬件加速栈'),
 						ctCountText
 					]),
-					E('div', { 'class': 'zta-sec-sub' }, '实时读取 `/proc/sys/net/netfilter/nf_conntrack_count` 与 `nf_conntrack_max`'),
-					E('div', { 'class': 'zta-bar-track' }, [ ctBarFill ])
+					E('div', { 'class': 'zta-sec-sub' }, '实时读取连接追踪负载、MTK PPE 硬件条目、bridger 与 irqbalance 状态'),
+					E('div', { 'class': 'zta-bar-track' }, [ ctBarFill ]),
+					hwStackWall
 				])
 			]),
 			E('div', { 'class': 'zta-card' }, [
 				E('div', { 'class': 'zta-sec-head' }, [
 					E('h3', { 'class': 'zta-sec-title' }, '透明代理与 nftables 表探测'),
-					E('div', { 'class': 'zta-actions' }, [ btnReload, btnReset ])
+					E('div', { 'class': 'zta-actions' }, [ nftFlowLink, btnReload, btnReset ])
 				]),
 				E('div', { 'class': 'zta-sec-sub', 'style': 'margin-bottom:8px;' }, '已识别透明代理 / QoS 环境：'),
 				envProxiesWall,
@@ -605,6 +656,27 @@ return view.extend({
 			});
 		}
 
+		function syncFromFirewall() {
+			if (busy)
+				return;
+			busy = true;
+			showToast('正在以原生防火墙配置为准同步 TurboACC…', 'warn');
+			callSyncFromFirewall().then(function(r) {
+				busy = false;
+				if (!isRpcOk(r)) {
+					showToast((r && r.error) || '同步防火墙配置失败', 'err');
+					return;
+				}
+				clearDirty();
+				if (r.summary)
+					applySummary(r.summary);
+				showToast('已与 /etc/config/firewall 同步对齐', 'ok');
+			}).catch(function(e) {
+				busy = false;
+				showToast('同步异常：' + e, 'err');
+			});
+		}
+
 		function applyDraft() {
 			if (busy)
 				return;
@@ -656,6 +728,7 @@ return view.extend({
 			rowFoHw.style.display = (fp === 'flow_offloading' && f.offloading_hw) ? 'flex' : 'none';
 			rowFoHw6.style.display = (fp === 'flow_offloading' && f.offloading_hw && f.offloading_hw_ipv6 && draft.fastpath_fo_hw) ? 'flex' : 'none';
 			rowWed.style.display = (fp === 'flow_offloading' && f.offloading_hw && f.wed && draft.fastpath_fo_hw) ? 'flex' : 'none';
+			rowProxyBypass.style.display = (fp === 'flow_offloading' && f.proxy_bypass) ? 'flex' : 'none';
 			rowFcBr.style.display = (fp === 'fast_classifier') ? 'flex' : 'none';
 			rowFc6.style.display = (fp === 'fast_classifier') ? 'flex' : 'none';
 			rowMhEth.style.display = (fp === 'mediatek_hnat') ? 'flex' : 'none';
@@ -664,6 +737,7 @@ return view.extend({
 			rowFullcone.style.display = (f.fullcone_nft || f.fullcone_broadcom) ? 'flex' : 'none';
 			rowFullcone6.style.display = f.fullcone6 ? 'flex' : 'none';
 			rowCca.style.display = (f.tcpcca && Array.isArray(f.cca) && f.cca.length > 0) ? 'flex' : 'none';
+			rowQdisc.style.display = (f.qdisc_supported && Array.isArray(f.qdiscs) && f.qdiscs.length > 0) ? 'flex' : 'none';
 			rowPs.style.display = f.packet_steering ? 'flex' : 'none';
 			rowFlows.style.display = (f.packet_steering && f.packet_steering_all_cpus && draft.packet_steering !== '0') ? 'flex' : 'none';
 		}
@@ -680,6 +754,7 @@ return view.extend({
 			swFoHw.input.checked = !!draft.fastpath_fo_hw;
 			swFoHw6.input.checked = !!draft.fastpath_fo_hw_ipv6;
 			swWed.input.checked = !!draft.fastpath_mh_eth_hnat_wed;
+			swProxyBypass.input.checked = !!draft.proxy_bypass;
 			swFcBr.input.checked = !!draft.fastpath_fc_br;
 			swFc6.input.checked = !!draft.fastpath_fc_ipv6;
 			swMhEth.input.checked = !!draft.fastpath_mh_eth_hnat;
@@ -700,6 +775,22 @@ return view.extend({
 				selCca.appendChild(E('option', { 'value': a }, String(a).toUpperCase() + (a === 'bbr' ? '（推荐）' : '')));
 			});
 			selCca.value = draft.tcpcca;
+
+			selQdisc.innerHTML = '';
+			selQdisc.appendChild(E('option', { 'value': 'auto' }, '跟随系统 (auto)'));
+			var qdiscs = (Array.isArray(f.qdiscs) && f.qdiscs.length) ? f.qdiscs : [];
+			qdiscs.forEach(function(q) {
+				var suffix = (q === 'fq_codel' || q === 'fq') ? '（BBR 推荐）' : '';
+				selQdisc.appendChild(E('option', { 'value': q }, q + suffix));
+			});
+			if (draft.default_qdisc && !selQdisc.querySelector('option[value="' + draft.default_qdisc + '"]'))
+				selQdisc.appendChild(E('option', { 'value': draft.default_qdisc }, draft.default_qdisc));
+			selQdisc.value = draft.default_qdisc || 'auto';
+
+			var ctStr = String(draft.conntrack_max || 0);
+			if (!selCtMax.querySelector('option[value="' + ctStr + '"]'))
+				selCtMax.appendChild(E('option', { 'value': ctStr }, ctStr + ' (自定义)'));
+			selCtMax.value = ctStr;
 
 			selPs.innerHTML = '';
 			selPs.appendChild(E('option', { 'value': '0' }, '关闭'));
@@ -752,32 +843,47 @@ return view.extend({
 				heroPills.appendChild(E('span', { 'class': 'zta-pill is-warn' }, '检测到 SQM QoS'));
 
 			// 4 KPI Cards
+			var ppe = st.mtk_ppe || {};
 			if (st.engine === 'flow_offloading') {
 				kpiEngineVal.textContent = st.hw ? '硬件分载' : '软件分载';
-				kpiEngineSub.textContent = st.hw_fallback
-					? '已请求硬件 · fw4 降级软分载'
-					: ('已接入 ' + (st.flowtable_devices ? st.flowtable_devices.length : 0) + ' 个接口');
+				if (st.hw && ppe.available) {
+					kpiEngineSub.textContent = 'MTK PPE 硬件绑定 ' + (ppe.bound || 0) + ' 条流';
+				} else if (st.hw_fallback) {
+					kpiEngineSub.textContent = '已请求硬件 · fw4 降级软分载';
+				} else {
+					kpiEngineSub.textContent = '已接入 ' + (st.flowtable_devices ? st.flowtable_devices.length : 0) + ' 个接口' +
+						(st.proxy_bypass_live ? ' · 代理旁路保护中' : '');
+				}
 			} else {
 				kpiEngineVal.textContent = st.engine ? engineLabel(st.engine) : '未开启';
 				kpiEngineSub.textContent = st.deferred ? '等待 NSS full tier' : (st.engine ? '内核模块已加载' : '仅使用常规转发');
 			}
 
+			var fcZones = Array.isArray(st.fullcone_zones) && st.fullcone_zones.length ? ('区域 ' + st.fullcone_zones.join('/') + ' · ') : '';
 			kpiNatVal.textContent = st.fullcone ? (st.fullcone === 'broadcom' ? 'NAT1 (Broadcom)' : 'NAT1 (nft)') : '常规 NAT';
-			kpiNatSub.textContent = st.fullcone6 ? 'IPv4 + IPv6 已激活' : (st.fullcone ? 'IPv4 Full-Cone 已实测生效' : '未启用 Full-Cone');
+			kpiNatSub.textContent = st.fullcone6 ? (fcZones + 'IPv4 + IPv6 已激活') : (st.fullcone ? (fcZones + 'IPv4 Full-Cone 已生效') : '未启用 Full-Cone');
 
-			kpiCcaVal.textContent = st.cca ? String(st.cca).toUpperCase() : '—';
-			kpiCcaSub.textContent = f.cca ? ('内核可选：' + f.cca.map(function(x) { return String(x).toUpperCase(); }).join(' / ')) : '—';
+			kpiCcaVal.textContent = (st.cca ? String(st.cca).toUpperCase() : '—') + (st.qdisc ? (' · ' + st.qdisc) : '');
+			kpiCcaSub.textContent = (st.sysctl_persisted ? 'sysctl.d 已持久化 · ' : '') +
+				(f.cca ? ('可选 ' + f.cca.map(function(x) { return String(x).toUpperCase(); }).join('/')) : '—');
 
 			kpiPsVal.textContent = psLabel(st.packet_steering);
 			kpiPsSub.textContent = (ct.count != null && ct.max != null)
 				? ('连接数 ' + ct.count + ' / ' + ct.max + (st.steering_flows > 0 ? (' · RFS ' + st.steering_flows) : ''))
 				: (st.steering_flows > 0 ? ('RFS 流深度 ' + st.steering_flows) : '多核软中断引导');
 
-			// WED honest description
+			// Honest inline status hints
 			if (f.wed) {
 				wedDescEl.textContent = '驱动 ' + (f.wed_module || 'mt7915e') +
 					' · 内核当前：' + (st.wed_kernel ? '已启用' : '未启用') +
 					(st.wed_reboot_required ? '（启动参数已更新，重启后生效）' : '（写入 /etc/modules.d/ 持久化）');
+			}
+			proxyBypassDescEl.textContent = st.proxy_bypass_live
+				? '状态：已在 inet fw4 forward 链生效（位于 flow offload @ft 之前），自动跳过带 meta/ct mark 的代理流'
+				: '开启后在 fw4 forward 链流分载前自动跳过带 meta/ct mark 的透明代理或策略路由连接';
+			if (ct.mem_mib || ct.recommended_max) {
+				ctMaxDescEl.textContent = (ct.mem_mib ? ('本机内存 ' + ct.mem_mib + ' MiB · ') : '') +
+					'推荐上限 ' + (ct.recommended_max || 32768) + '，持久化写入 /etc/sysctl.d/';
 			}
 
 			// Advisories & Conflict Guard
@@ -790,7 +896,16 @@ return view.extend({
 						E('div', { 'class': 'zta-adv-desc' }, c.detail)
 					])
 				];
-				if (c.recommended_preset) {
+				if (c.action_type === 'sync_firewall') {
+					var actWrap = E('div', { 'class': 'zta-actions' });
+					var btnSyncFw = E('button', { 'class': 'zta-btn zta-btn-sm', 'type': 'button' }, '以防火墙为准同步');
+					btnSyncFw.addEventListener('click', syncFromFirewall);
+					var btnApplyTa = E('button', { 'class': 'zta-btn zta-btn-primary zta-btn-sm', 'type': 'button' }, '以 TurboACC 覆盖生效');
+					btnApplyTa.addEventListener('click', function() { btnReload.click(); });
+					actWrap.appendChild(btnSyncFw);
+					actWrap.appendChild(btnApplyTa);
+					rowChildren.push(actWrap);
+				} else if (c.recommended_preset) {
 					var btnRec = E('button', { 'class': 'zta-btn zta-btn-primary zta-btn-sm', 'type': 'button' }, '一键应用推荐预设');
 					btnRec.addEventListener('click', function() { applyPreset(c.recommended_preset); });
 					rowChildren.push(btnRec);
@@ -803,26 +918,60 @@ return view.extend({
 			ftStatusPill.className = 'zta-pill ' + (diag.flowtable_present ? 'is-ok' : '');
 			ftOffloadPill.textContent = diag.hw_offload_flag ? 'flags offload (硬件)' : (diag.flowtable_present ? '软件流表' : '—');
 			ftOffloadPill.className = 'zta-pill ' + (diag.hw_offload_flag ? 'is-brand' : '');
+			ftBypassPill.textContent = diag.proxy_bypass_live ? '代理旁路生效中' : '未启用旁路';
+			ftBypassPill.className = 'zta-pill ' + (diag.proxy_bypass_live ? 'is-info' : '');
 
 			ftDevicesWall.innerHTML = '';
-			var devs = diag.flowtable_devices || [];
-			if (devs.length === 0) {
+			var devDetails = (Array.isArray(diag.flowtable_device_details) && diag.flowtable_device_details.length)
+				? diag.flowtable_device_details
+				: (diag.flowtable_devices || []).map(function(d) { return { name: d, driver: null, hw_capable: true }; });
+			if (devDetails.length === 0) {
 				ftDevicesWall.appendChild(E('span', { 'class': 'zta-sec-sub' }, '当前无已绑定流分载接口'));
 			} else {
-				devs.forEach(function(d) { ftDevicesWall.appendChild(E('span', { 'class': 'zta-chip' }, d)); });
+				devDetails.forEach(function(d) {
+					var label = d.name + (d.driver ? (' · ' + d.driver) : '') + (d.hw_capable === false ? ' (不支持硬解)' : '');
+					ftDevicesWall.appendChild(E('span', {
+						'class': 'zta-chip' + (d.hw_capable === false ? ' is-warn' : '')
+					}, label));
+				});
 			}
 
 			if (ct.count != null && ct.max != null) {
-				ctCountText.textContent = ct.count + ' / ' + ct.max + ' (' + (ct.pct != null ? ct.pct : 0) + '%)';
-				ctBarFill.style.width = Math.max(2, Math.min(100, ct.pct || 0)) + '%';
+				var pct = ct.pct != null ? ct.pct : 0;
+				ctCountText.textContent = ct.count + ' / ' + ct.max + ' (' + pct + '%)';
+				ctCountText.className = 'zta-pill ' + (pct >= 85 ? 'is-err' : (pct >= 75 ? 'is-warn' : 'is-ok'));
+				ctBarFill.style.width = Math.max(2, Math.min(100, pct)) + '%';
+				ctBarFill.className = 'zta-bar-fill' + (pct >= 85 ? ' is-err' : (pct >= 75 ? ' is-warn' : ''));
 			} else {
 				ctCountText.textContent = '不可读';
 			}
 
+			hwStackWall.innerHTML = '';
+			var dPpe = diag.mtk_ppe || ppe;
+			if (dPpe && dPpe.available) {
+				hwStackWall.appendChild(E('span', { 'class': 'zta-pill ' + (dPpe.bound > 0 ? 'is-ok' : 'is-info') }, 'MTK PPE 硬件流：' + (dPpe.bound || 0) + ' / ' + (dPpe.total || 0)));
+			}
+			var dBr = diag.bridger || st.bridger;
+			if (dBr) {
+				hwStackWall.appendChild(E('span', {
+					'class': 'zta-pill ' + (dBr.running ? 'is-ok' : (dBr.installed ? 'is-warn' : ''))
+				}, 'bridger 二层硬解：' + (dBr.running ? '运行中' : (dBr.installed ? '已安装未运行' : '未安装'))));
+			}
+			var dIrq = diag.irqbalance || st.irqbalance;
+			if (dIrq) {
+				hwStackWall.appendChild(E('span', {
+					'class': 'zta-pill ' + (dIrq.running ? 'is-ok' : '')
+				}, 'irqbalance：' + (dIrq.running ? '运行中' : (dIrq.installed ? '未运行' : '未安装'))));
+			}
+			hwStackWall.appendChild(E('span', {
+				'class': 'zta-pill ' + (st.sysctl_persisted ? 'is-ok' : '')
+			}, 'sysctl.d：' + (st.sysctl_persisted ? '已持久化' : '未写入')));
+
 			envProxiesWall.innerHTML = '';
 			if (env.proxies && env.proxies.length > 0) {
 				env.proxies.forEach(function(p) {
-					envProxiesWall.appendChild(E('span', { 'class': 'zta-pill is-info' }, p.name + ' · ' + p.via));
+					var modeStr = p.mode === 'tun' ? ' [TUN]' : (p.mode === 'tproxy' ? ' [TProxy/nft]' : '');
+					envProxiesWall.appendChild(E('span', { 'class': 'zta-pill is-info' }, p.name + modeStr + ' · ' + p.via));
 				});
 			} else {
 				envProxiesWall.appendChild(E('span', { 'class': 'zta-pill is-ok' }, '未检测到透明代理表'));
@@ -844,12 +993,15 @@ return view.extend({
 				[ 'fw4 软件流分载', !!fwc.flow_offloading ],
 				[ '硬件流分载支持', !!f.offloading_hw ],
 				[ 'IPv6 硬件流分载', !!fwc.flow_offloading_hw_ipv6 ],
+				[ '代理旁路 (ruleset-post)', !!f.proxy_bypass ],
 				[ 'Full-Cone (nftables)', !!f.fullcone_nft ],
 				[ 'fw4 Full-Cone 参数类型', fwc.fullcone ? (fwc.fullcone_boolean ? 'bool (ImmortalWrt)' : 'int') : false ],
 				[ 'IPv6 Full-Cone', !!f.fullcone6 ],
 				[ 'MediaTek WED 模块', f.wed ? (f.wed_module || true) : false ],
+				[ 'bridger 二层硬解', !!f.bridger_installed ],
 				[ 'Packet Steering 全核', !!f.packet_steering_all_cpus ],
-				[ 'TCP BBR 可用', Array.isArray(f.cca) && f.cca.indexOf('bbr') >= 0 ]
+				[ 'TCP BBR 可用', Array.isArray(f.cca) && f.cca.indexOf('bbr') >= 0 ],
+				[ '可用队列调度 (qdisc)', Array.isArray(f.qdiscs) && f.qdiscs.length ? f.qdiscs.join(' / ') : false ]
 			];
 			capGrid.innerHTML = '';
 			capItems.forEach(function(item) {

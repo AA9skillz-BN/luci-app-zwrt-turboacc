@@ -25,7 +25,8 @@
 					"apply_config",
 					"apply_preset",
 					"reload_rules",
-					"reset_defaults"
+					"reset_defaults",
+					"sync_from_firewall"
 				]
 			},
 			"uci": [

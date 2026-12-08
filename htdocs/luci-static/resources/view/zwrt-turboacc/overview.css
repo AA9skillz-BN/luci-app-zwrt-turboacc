@@ -516,6 +516,11 @@
 }
 
 .zta-btn {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	gap: 5px;
+	text-decoration: none;
 	appearance: none;
 	border-radius: 10px;
 	padding: 8px 14px;
@@ -528,6 +533,7 @@
 	transition: transform .12s, opacity .15s, border-color .15s, background .15s;
 	line-height: 1.25;
 	white-space: nowrap;
+	flex-shrink: 0;
 }
 
 .zta-btn:hover:not(:disabled) { border-color: var(--zt-brand); }
@@ -562,6 +568,12 @@
 	color: var(--zt-fg);
 }
 
+.zta-chip.is-warn {
+	color: var(--zt-warn);
+	border-color: color-mix(in srgb, var(--zt-warn) 44%, transparent);
+	background: color-mix(in srgb, var(--zt-warn) 10%, var(--zt-sub));
+}
+
 .zta-bar-track {
 	height: 8px;
 	border-radius: 999px;
@@ -576,6 +588,14 @@
 	border-radius: 999px;
 	background: linear-gradient(90deg, var(--zt-brand), var(--zt-info));
 	transition: width .3s ease;
+}
+
+.zta-bar-fill.is-warn {
+	background: linear-gradient(90deg, var(--zt-warn), #fbbf24);
+}
+
+.zta-bar-fill.is-err {
+	background: linear-gradient(90deg, var(--zt-err), #f87171);
 }
 
 .zta-cap-grid {
