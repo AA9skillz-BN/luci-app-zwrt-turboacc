@@ -10,7 +10,7 @@
 import * as fs from 'fs';
 import * as uci from 'uci';
 
-export const VERSION = '1.2.0';
+export const VERSION = '1.3.0';
 const CONFIG = 'turboacc';
 const SECTION = 'config';
 const FWCONFIG = 'firewall';

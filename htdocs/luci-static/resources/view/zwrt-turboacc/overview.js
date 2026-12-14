@@ -79,7 +79,7 @@ function injectCss() {
 	document.head.appendChild(E('link', {
 		'rel': 'stylesheet',
 		'data-zwrt-turboacc-css': '1',
-		'href': L.resource('view/zwrt-turboacc/overview.css') + '?v=1.2.0'
+		'href': L.resource('view/zwrt-turboacc/overview.css') + '?v=1.3.0'
 	}));
 }
 
@@ -133,6 +133,98 @@ function buildBoltSvg() {
 	path.setAttribute('d', 'M13.5 2L4 13.5h6.5L9.5 22 20 10.5h-6.5L13.5 2z');
 	svg.appendChild(path);
 	return svg;
+}
+
+function buildPresetIconSvg(id) {
+	var svg = document.createElementNS(SVG_NS, 'svg');
+	svg.setAttribute('viewBox', '0 0 24 24');
+	svg.setAttribute('width', '17');
+	svg.setAttribute('height', '17');
+	svg.setAttribute('fill', 'none');
+	svg.setAttribute('stroke', 'currentColor');
+	svg.setAttribute('stroke-width', '1.9');
+	svg.setAttribute('stroke-linecap', 'round');
+	svg.setAttribute('stroke-linejoin', 'round');
+	var paths = {
+		direct_hw: [ 'M13 2 3 14h9l-1 8 10-12h-9l1-8z' ],
+		proxy_compat: [ 'M16 3h5v5', 'M4 20 21 3', 'M21 16v5h-5', 'M15 15l6 6', 'M4 4l5 5' ],
+		gaming_nat1: [ 'M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2Z', 'M12 6a6 6 0 1 0 6 6', 'M12 10a2 2 0 1 0 2 2' ],
+		clean_bbr: [ 'M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z', 'm9 12 2 2 4-4' ]
+	};
+	(paths[id] || paths.direct_hw).forEach(function(d) {
+		var p = document.createElementNS(SVG_NS, 'path');
+		p.setAttribute('d', d);
+		svg.appendChild(p);
+	});
+	return svg;
+}
+
+function svgEl(tag, attrs, text) {
+	var el = document.createElementNS(SVG_NS, tag);
+	if (attrs) {
+		Object.keys(attrs).forEach(function(k) { el.setAttribute(k, String(attrs[k])); });
+	}
+	if (text != null)
+		el.textContent = String(text);
+	return el;
+}
+
+function buildPacketFlowSvg() {
+	var svg = svgEl('svg', {
+		'class': 'zta-flow-svg',
+		'viewBox': '0 0 820 120',
+		'role': 'img',
+		'aria-label': '实时数据包加速转发管线图'
+	});
+
+	// Base rails
+	svg.appendChild(svgEl('path', { 'class': 'zta-flow-rail', 'd': 'M116 60 H188' }));
+	svg.appendChild(svgEl('path', { 'class': 'zta-flow-rail', 'd': 'M296 60 C332 60, 338 28, 376 28 H514 C552 28, 558 60, 594 60' }));
+	svg.appendChild(svgEl('path', { 'class': 'zta-flow-rail', 'd': 'M296 60 C332 60, 338 92, 376 92 H514 C552 92, 558 60, 594 60' }));
+	svg.appendChild(svgEl('path', { 'class': 'zta-flow-rail', 'd': 'M702 60 H744' }));
+
+	// Animated active beams
+	var beamIn = svgEl('path', { 'class': 'zta-flow-beam is-entry', 'd': 'M116 60 H188' });
+	var beamFast = svgEl('path', { 'class': 'zta-flow-beam is-fast', 'd': 'M296 60 C332 60, 338 28, 376 28 H514 C552 28, 558 60, 594 60' });
+	var beamStd = svgEl('path', { 'class': 'zta-flow-beam is-std', 'd': 'M296 60 C332 60, 338 92, 376 92 H514 C552 92, 558 60, 594 60' });
+	var beamOut = svgEl('path', { 'class': 'zta-flow-beam is-out', 'd': 'M702 60 H744' });
+	svg.appendChild(beamIn);
+	svg.appendChild(beamFast);
+	svg.appendChild(beamStd);
+	svg.appendChild(beamOut);
+
+	function addNode(x, y, w, h, title, sub, cls) {
+		var g = svgEl('g', { 'class': 'zta-fn-node ' + (cls || '') });
+		var rect = svgEl('rect', { 'x': x, 'y': y, 'width': w, 'height': h, 'rx': '10' });
+		var t1 = svgEl('text', { 'x': x + w / 2, 'y': y + 20, 'text-anchor': 'middle', 'class': 'zta-fn-t1' }, title);
+		var t2 = svgEl('text', { 'x': x + w / 2, 'y': y + 36, 'text-anchor': 'middle', 'class': 'zta-fn-t2' }, sub);
+		g.appendChild(rect);
+		g.appendChild(t1);
+		g.appendChild(t2);
+		svg.appendChild(g);
+		return { g: g, t1: t1, t2: t2 };
+	}
+
+	var nLan = addNode(16, 36, 100, 48, 'LAN 终端', '局域网入站', '');
+	var nRps = addNode(188, 36, 108, 48, '多核引导', 'RPS / RFS', '');
+	var nFast = addNode(376, 6, 138, 44, '流分载快车道', '未开启', 'is-lane');
+	var nStd = addNode(376, 70, 138, 44, '常规 / 旁路', 'Netfilter', 'is-lane');
+	var nTcp = addNode(594, 36, 108, 48, 'TCP / 队列', 'BBR · fq', '');
+	var nWan = addNode(744, 36, 64, 48, '出口', 'WAN/5G', '');
+
+	return {
+		svg: svg,
+		beamIn: beamIn,
+		beamFast: beamFast,
+		beamStd: beamStd,
+		beamOut: beamOut,
+		nLan: nLan,
+		nRps: nRps,
+		nFast: nFast,
+		nStd: nStd,
+		nTcp: nTcp,
+		nWan: nWan
+	};
 }
 
 function makeSwitch(checked, onChange) {
@@ -265,12 +357,23 @@ return view.extend({
 
 		var kpiEngineVal = E('div', { 'class': 'zta-kpi-v' }, '—');
 		var kpiEngineSub = E('div', { 'class': 'zta-kpi-sub' }, '—');
+		var kpiEngineBar = E('div', { 'class': 'zta-kpi-mini-fill is-ok', 'style': 'width:0%;' });
 		var kpiNatVal = E('div', { 'class': 'zta-kpi-v' }, '—');
 		var kpiNatSub = E('div', { 'class': 'zta-kpi-sub' }, '—');
 		var kpiCcaVal = E('div', { 'class': 'zta-kpi-v' }, '—');
 		var kpiCcaSub = E('div', { 'class': 'zta-kpi-sub' }, '—');
 		var kpiPsVal = E('div', { 'class': 'zta-kpi-v' }, '—');
 		var kpiPsSub = E('div', { 'class': 'zta-kpi-sub' }, '—');
+		var kpiCtBar = E('div', { 'class': 'zta-kpi-mini-fill', 'style': 'width:0%;' });
+
+		var flowViz = buildPacketFlowSvg();
+		var flowWrap = E('div', { 'class': 'zta-flow-wrap' }, [ flowViz.svg ]);
+
+		function pulseHeroOrb() {
+			heroOrb.classList.remove('is-flash');
+			void heroOrb.offsetWidth;
+			heroOrb.classList.add('is-flash');
+		}
 
 		var heroCard = E('div', { 'class': 'zta-card zta-hero' }, [
 			E('div', { 'class': 'zta-hero-top' }, [
@@ -280,11 +383,22 @@ return view.extend({
 				]),
 				heroPills
 			]),
+			flowWrap,
 			E('div', { 'class': 'zta-kpi-grid' }, [
-				E('div', { 'class': 'zta-kpi' }, [ E('div', { 'class': 'zta-kpi-k' }, '转发流分载实态'), kpiEngineVal, kpiEngineSub ]),
+				E('div', { 'class': 'zta-kpi' }, [
+					E('div', { 'class': 'zta-kpi-k' }, '转发流分载实态'),
+					kpiEngineVal,
+					kpiEngineSub,
+					E('div', { 'class': 'zta-kpi-mini-track' }, [ kpiEngineBar ])
+				]),
 				E('div', { 'class': 'zta-kpi' }, [ E('div', { 'class': 'zta-kpi-k' }, 'Full-Cone NAT 实测'), kpiNatVal, kpiNatSub ]),
 				E('div', { 'class': 'zta-kpi' }, [ E('div', { 'class': 'zta-kpi-k' }, 'TCP 拥塞与队列调度'), kpiCcaVal, kpiCcaSub ]),
-				E('div', { 'class': 'zta-kpi' }, [ E('div', { 'class': 'zta-kpi-k' }, '多核分流 / 连接追踪'), kpiPsVal, kpiPsSub ])
+				E('div', { 'class': 'zta-kpi' }, [
+					E('div', { 'class': 'zta-kpi-k' }, '多核分流 / 连接追踪'),
+					kpiPsVal,
+					kpiPsSub,
+					E('div', { 'class': 'zta-kpi-mini-track' }, [ kpiCtBar ])
+				])
 			])
 		]);
 
@@ -506,7 +620,8 @@ return view.extend({
 			])
 		]);
 
-		// Save Bar
+		// Save Bar (sticky when dirty)
+		var saveDot = E('span', { 'class': 'zta-save-dot' });
 		var saveStateText = E('span', { 'style': 'font-size:13px; font-weight:600;' }, '当前配置已与内核规则同步');
 		var btnDiscard = E('button', { 'class': 'zta-btn zta-btn-sm', 'type': 'button', 'disabled': '' }, '放弃更改');
 		var btnSave = E('button', { 'class': 'zta-btn zta-btn-primary', 'type': 'button' }, '保存并立即生效');
@@ -520,7 +635,7 @@ return view.extend({
 		btnSave.addEventListener('click', applyDraft);
 
 		var saveBar = E('div', { 'class': 'zta-savebar' }, [
-			saveStateText,
+			E('div', { 'class': 'zta-save-status' }, [ saveDot, saveStateText ]),
 			E('div', { 'class': 'zta-actions' }, [ btnDiscard, btnSave ])
 		]);
 
@@ -668,6 +783,7 @@ return view.extend({
 
 		function markDirty() {
 			draftDirty = true;
+			saveBar.classList.add('is-dirty');
 			saveStateText.textContent = '有未保存的加速设置更改（点击右侧保存立即生效）';
 			btnDiscard.disabled = false;
 			renderPresets();
@@ -675,6 +791,7 @@ return view.extend({
 
 		function clearDirty() {
 			draftDirty = false;
+			saveBar.classList.remove('is-dirty');
 			saveStateText.textContent = '当前配置已与内核规则同步';
 			btnDiscard.disabled = true;
 		}
@@ -693,6 +810,7 @@ return view.extend({
 				clearDirty();
 				if (r.summary)
 					applySummary(r.summary);
+				pulseHeroOrb();
 				var note = r.wed_reboot_required ? '（WED 启动参数已写入，重启后生效）' : '';
 				showToast('预设已立即生效' + note, 'ok');
 			}).catch(function(e) {
@@ -737,6 +855,7 @@ return view.extend({
 				clearDirty();
 				if (r.summary)
 					applySummary(r.summary);
+				pulseHeroOrb();
 				var note = r.wed_reboot_required ? '（WED 参数已持久化，重启生效）' : '';
 				showToast('加速配置已保存并立即热生效' + note, 'ok');
 			}).catch(function(e) {
@@ -752,12 +871,17 @@ return view.extend({
 			presetGrid.innerHTML = '';
 			keys.forEach(function(k) {
 				var p = presets[k] || DEFAULT_PRESETS[k];
+				var isAct = !draftDirty && draft.preset === k;
 				var card = E('button', {
-					'class': 'zta-preset-card' + (!draftDirty && draft.preset === k ? ' is-active' : ''),
+					'class': 'zta-preset-card' + (isAct ? ' is-active' : ''),
 					'type': 'button',
 					'data-preset': k
 				}, [
-					E('div', { 'class': 'zta-preset-title' }, p.name),
+					E('div', { 'class': 'zta-preset-head' }, [
+						E('span', { 'class': 'zta-preset-ico' }, [ buildPresetIconSvg(k) ]),
+						E('div', { 'class': 'zta-preset-title' }, p.name),
+						isAct ? E('span', { 'class': 'zta-preset-check' }, '✓ 当前') : E('span')
+					]),
 					E('div', { 'class': 'zta-preset-desc' }, p.desc)
 				]);
 				card.addEventListener('click', function() { applyPreset(k); });
@@ -923,6 +1047,45 @@ return view.extend({
 			kpiPsSub.textContent = (ct.count != null && ct.max != null)
 				? ('连接数 ' + ct.count + ' / ' + ct.max + (st.steering_flows > 0 ? (' · RFS ' + st.steering_flows) : ''))
 				: (st.steering_flows > 0 ? ('RFS 流深度 ' + st.steering_flows) : '多核软中断引导');
+
+			// KPI 3px Mini-Bars
+			var kpiOffPct = (ct.offload_available && ct.offload_total > 0 && ct.offload_pct != null)
+				? Math.max(ct.offload_pct > 0 ? 5 : 0, Math.min(100, ct.offload_pct))
+				: (engActive ? 100 : 0);
+			kpiEngineBar.style.width = kpiOffPct + '%';
+			kpiEngineBar.className = 'zta-kpi-mini-fill ' + (st.hw ? 'is-brand' : (engActive ? 'is-ok' : ''));
+
+			var kpiCtPct = (ct.pct != null) ? Math.max(2, Math.min(100, ct.pct)) : 0;
+			kpiCtBar.style.width = kpiCtPct + '%';
+			kpiCtBar.className = 'zta-kpi-mini-fill' + (kpiCtPct >= 85 ? ' is-err' : (kpiCtPct >= 75 ? ' is-warn' : ''));
+
+			// Update Live Packet Flow Pipeline SVG
+			var rpsOn = st.packet_steering && st.packet_steering !== '0';
+			flowViz.nRps.g.setAttribute('class', 'zta-fn-node' + (rpsOn ? ' is-active' : ''));
+			flowViz.nRps.t2.textContent = rpsOn ? (st.steering_flows > 0 ? ('全核 · RFS ' + st.steering_flows) : 'RPS 已开启') : '默认单核';
+
+			var fastModeCls = engActive ? (st.hw ? 'is-hw' : 'is-sw') : 'is-off';
+			flowViz.beamFast.setAttribute('class', 'zta-flow-beam is-fast ' + fastModeCls);
+			flowViz.nFast.g.setAttribute('class', 'zta-fn-node is-lane ' + fastModeCls);
+			flowViz.nFast.t1.textContent = st.hw ? '硬件流分载 (HW)' : (engActive ? '软件流分载 (SW)' : '流分载快车道');
+			flowViz.nFast.t2.textContent = (ct.offload_available && ct.offload_total > 0 && ct.offload_pct != null)
+				? ('OFFLOAD ' + ct.offload_pct + '% 命中')
+				: (engActive ? '已激活加速' : '未启用');
+
+			var bypassTags = [];
+			if (st.proxy_bypass_live) bypassTags.push('代理旁路');
+			if (st.fm350_ttl_bypass_live) bypassTags.push('TTL 旁路');
+			var stdActive = !engActive || bypassTags.length > 0;
+			flowViz.beamStd.setAttribute('class', 'zta-flow-beam is-std ' + (bypassTags.length > 0 ? 'is-bypass' : (!engActive ? 'is-sw' : 'is-dim')));
+			flowViz.nStd.g.setAttribute('class', 'zta-fn-node is-lane ' + (bypassTags.length > 0 ? 'is-bypass' : (!engActive ? 'is-active' : '')));
+			flowViz.nStd.t1.textContent = bypassTags.length > 0 ? bypassTags.join(' + ') : '常规转发路径';
+			flowViz.nStd.t2.textContent = bypassTags.length > 0 ? '安全绕过分载' : (!engActive ? '全量 Netfilter' : '未命中流回落');
+
+			var bbrOn = st.cca && String(st.cca).toLowerCase() === 'bbr';
+			flowViz.nTcp.g.setAttribute('class', 'zta-fn-node' + (bbrOn ? ' is-active' : ''));
+			flowViz.nTcp.t2.textContent = (st.cca ? String(st.cca).toUpperCase() : 'CUBIC') + (st.qdisc ? (' · ' + st.qdisc) : '');
+			flowViz.nWan.g.setAttribute('class', 'zta-fn-node' + (st.fullcone ? ' is-active' : ''));
+			flowViz.nWan.t2.textContent = st.fullcone ? 'NAT1 出口' : 'WAN / 5G';
 
 			// Honest inline status hints
 			if (f.wed) {

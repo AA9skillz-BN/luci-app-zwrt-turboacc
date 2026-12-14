@@ -658,3 +658,243 @@ html[data-density="compact"] .zta-card { padding: 12px 14px; }
 html[data-density="compact"] .zta-kpi { padding: 10px 12px; }
 html[data-density="compact"] .zta-form-row { padding-bottom: 8px; }
 html[data-density="compact"] .zta-preset-card { padding: 10px 12px; }
+html[data-density="compact"] .zta-flow-wrap { padding: 8px 10px; }
+
+/* ==================== v1.3.0: Live Packet Flow SVG, Breathing Orb & Sticky Savebar ==================== */
+.zta-orb {
+	position: relative;
+	transition: transform .22s ease, box-shadow .22s ease, border-color .22s ease;
+}
+.zta-orb.is-on::after,
+.zta-orb.is-brand::after {
+	content: "";
+	position: absolute;
+	inset: -5px;
+	border-radius: 20px;
+	border: 1.5px solid currentColor;
+	opacity: 0;
+	pointer-events: none;
+	animation: zta-orb-breathe 2.8s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+.zta-orb.is-flash {
+	animation: zta-orb-flash 0.36s cubic-bezier(0.22, 1, 0.36, 1);
+}
+@keyframes zta-orb-breathe {
+	0% { transform: scale(0.95); opacity: 0.42; }
+	70% { transform: scale(1.08); opacity: 0; }
+	100% { transform: scale(1.08); opacity: 0; }
+}
+@keyframes zta-orb-flash {
+	0% { transform: scale(1); }
+	40% { transform: scale(1.1); box-shadow: 0 0 22px color-mix(in srgb, var(--zt-brand) 48%, transparent); }
+	100% { transform: scale(1); }
+}
+
+/* Packet Flow Pipeline SVG */
+.zta-flow-wrap {
+	position: relative;
+	padding: 12px 14px;
+	border-radius: 13px;
+	background: color-mix(in srgb, var(--zt-fg) 2.5%, var(--zt-sub));
+	border: 1px solid var(--zt-line);
+	overflow-x: auto;
+}
+.zta-flow-svg {
+	display: block;
+	width: 100%;
+	min-width: 580px;
+	height: auto;
+	max-height: 124px;
+}
+.zta-flow-rail {
+	fill: none;
+	stroke: var(--zt-line);
+	stroke-width: 2;
+	stroke-linecap: round;
+}
+.zta-flow-beam {
+	fill: none;
+	stroke: var(--zt-brand);
+	stroke-width: 2.6;
+	stroke-linecap: round;
+	stroke-dasharray: 8 14;
+	animation: zta-flow-dash 1.35s linear infinite;
+}
+.zta-flow-beam.is-hw {
+	stroke: var(--zt-brand);
+	stroke-width: 3;
+	stroke-dasharray: 10 12;
+	animation-duration: 0.9s;
+}
+.zta-flow-beam.is-sw {
+	stroke: var(--zt-ok);
+	stroke-width: 2.6;
+	animation-duration: 1.25s;
+}
+.zta-flow-beam.is-bypass {
+	stroke: var(--zt-info);
+	stroke-width: 2.2;
+	stroke-dasharray: 6 14;
+	animation-duration: 1.65s;
+}
+.zta-flow-beam.is-off,
+.zta-flow-beam.is-dim {
+	stroke: transparent;
+	animation: none;
+}
+@keyframes zta-flow-dash {
+	from { stroke-dashoffset: 44; }
+	to { stroke-dashoffset: 0; }
+}
+
+.zta-fn-node rect {
+	fill: var(--zt-bg);
+	stroke: var(--zt-line);
+	stroke-width: 1.3;
+	transition: stroke 0.2s ease, fill 0.2s ease;
+}
+.zta-fn-node.is-active rect,
+.zta-fn-node.is-sw rect {
+	stroke: color-mix(in srgb, var(--zt-ok) 58%, var(--zt-line));
+	fill: color-mix(in srgb, var(--zt-ok) 9%, var(--zt-bg));
+}
+.zta-fn-node.is-hw rect {
+	stroke: color-mix(in srgb, var(--zt-brand) 65%, var(--zt-line));
+	fill: color-mix(in srgb, var(--zt-brand) 11%, var(--zt-bg));
+}
+.zta-fn-node.is-bypass rect {
+	stroke: color-mix(in srgb, var(--zt-info) 58%, var(--zt-line));
+	fill: color-mix(in srgb, var(--zt-info) 9%, var(--zt-bg));
+}
+.zta-fn-node.is-off rect {
+	opacity: 0.55;
+}
+.zta-fn-t1 {
+	fill: var(--zt-fg);
+	font-size: 11.5px;
+	font-weight: 700;
+	font-family: var(--zw-font-sans, inherit);
+}
+.zta-fn-t2 {
+	fill: var(--zt-muted);
+	font-size: 10.5px;
+	font-weight: 600;
+	font-family: var(--zw-font-mono, ui-monospace, monospace);
+}
+
+/* KPI 3px Mini-Bars */
+.zta-kpi-mini-track {
+	margin-top: 4px;
+	height: 3px;
+	border-radius: 999px;
+	background: color-mix(in srgb, var(--zt-fg) 10%, transparent);
+	overflow: hidden;
+}
+.zta-kpi-mini-fill {
+	height: 100%;
+	border-radius: 999px;
+	background: var(--zt-brand);
+	transition: width 0.35s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.zta-kpi-mini-fill.is-ok { background: var(--zt-ok); }
+.zta-kpi-mini-fill.is-brand { background: linear-gradient(90deg, var(--zt-brand), var(--zt-info)); }
+.zta-kpi-mini-fill.is-warn { background: var(--zt-warn); }
+.zta-kpi-mini-fill.is-err { background: var(--zt-err); }
+
+/* Preset Cards with Icons & Active Top Stripe */
+.zta-preset-head {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+}
+.zta-preset-ico {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 28px;
+	height: 28px;
+	border-radius: 8px;
+	background: var(--zt-bg);
+	border: 1px solid var(--zt-line);
+	color: var(--zt-muted);
+	flex-shrink: 0;
+	transition: color 0.16s ease, border-color 0.16s ease, background-color 0.16s ease;
+}
+.zta-preset-card.is-active {
+	box-shadow: inset 0 2.5px 0 var(--zt-brand);
+}
+.zta-preset-card.is-active .zta-preset-ico {
+	color: var(--zt-brand);
+	border-color: color-mix(in srgb, var(--zt-brand) 42%, transparent);
+	background: color-mix(in srgb, var(--zt-brand) 12%, var(--zt-bg));
+}
+.zta-preset-check {
+	margin-left: auto;
+	font-size: 11px;
+	font-weight: 700;
+	color: var(--zt-brand);
+	white-space: nowrap;
+}
+
+/* Sticky Savebar & Theme v1.5.3 Optical Polish */
+.zta-save-status {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+}
+.zta-save-dot {
+	width: 8px;
+	height: 8px;
+	border-radius: 50%;
+	background: var(--zt-ok);
+	flex-shrink: 0;
+}
+.zta-savebar.is-dirty {
+	position: sticky;
+	bottom: 12px;
+	z-index: 40;
+	border-color: color-mix(in srgb, var(--zt-warn) 52%, var(--zt-line));
+	background: var(--zw-surface-elevated, var(--zt-bg));
+	box-shadow: 0 12px 32px -10px rgba(2, 6, 23, 0.35);
+}
+.zta-savebar.is-dirty .zta-save-dot {
+	background: var(--zt-warn);
+	box-shadow: 0 0 0 3px color-mix(in srgb, var(--zt-warn) 24%, transparent);
+}
+.zta-select {
+	box-shadow: var(--zw-input-shadow, none);
+}
+.zta-btn-primary {
+	background: var(--zw-btn-primary-bg, var(--zt-brand));
+	box-shadow: var(--zw-btn-primary-shadow, none);
+}
+.zta-tab.is-active {
+	background: var(--zw-btn-primary-bg, var(--zt-brand));
+	color: var(--zw-accent-contrast, var(--zt-on-brand));
+	box-shadow: var(--zw-btn-primary-shadow, none);
+}
+
+@media (hover: hover) {
+	.zta-preset-card:hover:not(:disabled) {
+		transform: translateY(-1px);
+		background: var(--zw-row-hover, var(--zt-sub));
+	}
+	.zta-form-row {
+		padding: 6px 8px 11px;
+		margin: 0 -8px;
+		border-radius: 8px;
+		transition: background-color 0.14s ease;
+	}
+	.zta-form-row:hover {
+		background: var(--zw-row-hover, transparent);
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.zta-orb.is-on::after,
+	.zta-orb.is-brand::after,
+	.zta-orb.is-flash,
+	.zta-flow-beam {
+		animation: none !important;
+	}
+}
