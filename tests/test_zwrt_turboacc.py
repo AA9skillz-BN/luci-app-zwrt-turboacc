@@ -22,7 +22,11 @@ def write_lf(path: Path, text: str) -> Path:
 
 class PackageContractTests(unittest.TestCase):
     def test_shell_scripts_pass_sh_n(self):
-        for rel in ("root/etc/init.d/turboacc", "root/etc/uci-defaults/90-zwrt-turboacc"):
+        for rel in (
+            "root/etc/init.d/turboacc",
+            "root/etc/uci-defaults/90-zwrt-turboacc",
+            "root/etc/hotplug.d/iface/91-zwrt-turboacc-ft",
+        ):
             p = REPO / rel
             res = subprocess.run(["sh", "-n", str(p)], text=True, capture_output=True)
             self.assertEqual(res.returncode, 0, res.stderr)
@@ -51,6 +55,7 @@ class PackageContractTests(unittest.TestCase):
             "zwrt_turboacc/main.uc",
             "zwrt-turboacc.uc",
             "90-zwrt-turboacc",
+            "91-zwrt-turboacc-ft",
             "overview.js",
             "overview.css",
         ):
@@ -176,8 +181,13 @@ for (let position in [ 'ruleset-pre', 'ruleset-post' ]) {}
             root / "proc/net/nf_conntrack",
             "ipv4 2 tcp 6 300 ESTABLISHED src=192.168.1.2 dst=1.1.1.1 [OFFLOAD] use=2\n"
             "ipv4 2 tcp 6 300 ESTABLISHED src=192.168.1.3 dst=8.8.8.8 [HW_OFFLOAD] use=2\n"
-            "ipv4 2 udp 17 120 src=192.168.1.4 dst=223.5.5.5 use=1\n",
+            "ipv4 2 udp 17 120 src=192.168.1.4 dst=223.5.5.5 mark=1 use=1\n",
         )
+        write_lf(root / "etc/init.d/bridger", "#!/bin/sh\n")
+        write_lf(root / "etc/init.d/irqbalance", "#!/bin/sh\n")
+        write_lf(root / "etc/config/irqbalance", "config irqbalance 'irqbalance'\n\toption enabled '0'\n")
+        write_lf(root / "sys/class/net/phy0-ap0/operstate", "up\n")
+        (root / "sys/class/net/464-wan_4").mkdir(parents=True, exist_ok=True)
         write_lf(root / "sys/module/mt7915e/parameters/wed_enable", "N\n")
         write_lf(root / "etc/modules.d/mt7915e", "mt7915e wed_enable=N\n")
         write_lf(root / "etc/init.d/packet_steering", "#!/bin/sh\n")
@@ -255,6 +265,10 @@ assert(sum.status.proxy_bypass_live == true);
 assert(sum.status.mtk_ppe.available == true && sum.status.mtk_ppe.bound == 2 && sum.status.mtk_ppe.total == 3);
 assert(sum.status.conntrack.count == 120 && sum.status.conntrack.max == 65536);
 assert(sum.status.conntrack.offload_available == true && sum.status.conntrack.offload_count == 2 && sum.status.conntrack.hw_offload_count == 1 && sum.status.conntrack.offload_pct == 67);
+assert(sum.status.conntrack.tcp_total == 2 && sum.status.conntrack.tcp_offload == 2 && sum.status.conntrack.tcp_offload_pct == 100);
+assert(sum.status.conntrack.udp_total == 1 && sum.status.conntrack.udp_offload == 0 && sum.status.conntrack.unoffloaded_marked == 1);
+assert(length(sum.status.flowtable_missing_devices) == 1 && sum.status.flowtable_missing_devices[0] == 'phy0-ap0');
+assert(sum.environment.xlat_active == true && index(sum.environment.xlat_devs, '464-wan_4') >= 0);
 assert(sum.status.fm350_ttl_bypass_live == true && sum.status.fm350_ttl_dev == 'eth2');
 assert(sum.status.sysctl_persisted == true);
 assert(index(read_raw('/etc/sysctl.d/90-zwrt-turboacc.conf'), 'net.ipv4.tcp_congestion_control=bbr') >= 0);
@@ -265,12 +279,16 @@ assert(sum.environment.proxy_modes.has_tun == true && sum.environment.proxy_mode
 let has_proxy_warn = false;
 let has_fallback_info = false;
 let has_bbr_qdisc = false;
+let has_missing_ft = false;
+let has_xlat_warn = false;
 for (let c in sum.conflicts) {
 	if (c.code == 'proxy_hw_offload') has_proxy_warn = true;
 	if (c.code == 'hw_offload_fallback' && index(c.detail, 'eth2') >= 0) has_fallback_info = true;
 	if (c.code == 'bbr_qdisc_pacing') has_bbr_qdisc = true;
+	if (c.code == 'flowtable_missing_devs' && c.action_type == 'reload_rules') has_missing_ft = true;
+	if (c.code == 'xlat_hw_offload') has_xlat_warn = true;
 }
-assert(has_proxy_warn && has_fallback_info && has_bbr_qdisc);
+assert(has_proxy_warn && has_fallback_info && has_bbr_qdisc && has_missing_ft && has_xlat_warn);
 
 // 4. Legacy ucitrack duplicate removed
 assert(store.ucitrack.dup == null);
@@ -312,12 +330,38 @@ for (let c in wr.summary.conflicts) {
 }
 assert(has_wed_bridger);
 
+// 7b. v1.4.0: custom bypass_targets, sysctl_profile, ft_auto_rebind, bridger & irqbalance controls
+store.irqbalance = { irqbalance: { '.type': 'irqbalance', enabled: '0' } };
+let v14 = validate_and_apply_config({
+	fastpath: 'flow_offloading',
+	fastpath_fo_hw: false,
+	proxy_bypass: true,
+	ft_auto_rebind: true,
+	bypass_targets: '192.168.1.50, udp:443, 51820',
+	sysctl_profile: 'balanced_5g',
+	bridger_enable: true,
+	irqbalance_enable: true
+});
+assert(v14.ok == true);
+let nft_inc = read_raw('/usr/share/nftables.d/ruleset-post/90-zwrt-turboacc-proxy-bypass.nft');
+assert(index(nft_inc, 'ip saddr 192.168.1.50') >= 0);
+assert(index(nft_inc, 'udp dport 443') >= 0);
+assert(index(nft_inc, 'tcp dport 51820') >= 0);
+let sysctl_txt = read_raw('/etc/sysctl.d/90-zwrt-turboacc.conf');
+assert(index(sysctl_txt, 'net.netfilter.nf_conntrack_tcp_timeout_established=1800') >= 0);
+assert(index(sysctl_txt, 'net.ipv4.tcp_fastopen=3') >= 0);
+assert(store.irqbalance.irqbalance.enabled == '1');
+assert(index(commands, '/etc/init.d/bridger enable >/dev/null 2>&1; /etc/init.d/bridger start >/dev/null 2>&1') >= 0);
+
 // 8. Reject invalid config inputs
 assert(validate_and_apply_config({ fastpath: 'evil;id' }).ok == false);
 assert(validate_and_apply_config({ tcpcca: 'nonexistent' }).ok == false);
 assert(validate_and_apply_config({ default_qdisc: 'bogus_qdisc' }).ok == false);
 assert(validate_and_apply_config({ conntrack_max: 999 }).ok == false);
 assert(validate_and_apply_config({ steering_flows: 99999 }).ok == false);
+assert(validate_and_apply_config({ sysctl_profile: 'evil_profile' }).ok == false);
+assert(validate_and_apply_config({ bypass_targets: '1.2.3.4; rm -rf /' }).ok == false);
+assert(validate_and_apply_config({ bypass_targets: '999.1.1.1' }).ok == false);
 
 // 9. stop() cleans up generated proxy-bypass nft & sysctl.d files
 stop();

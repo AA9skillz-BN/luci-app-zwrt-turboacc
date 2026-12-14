@@ -79,7 +79,7 @@ function injectCss() {
 	document.head.appendChild(E('link', {
 		'rel': 'stylesheet',
 		'data-zwrt-turboacc-css': '1',
-		'href': L.resource('view/zwrt-turboacc/overview.css') + '?v=1.3.0'
+		'href': L.resource('view/zwrt-turboacc/overview.css') + '?v=1.4.0'
 	}));
 }
 
@@ -272,11 +272,16 @@ function cloneCfg(cfg) {
 		fastpath_mh_eth_hnat_v6: true,
 		fastpath_mh_eth_hnat_wed: false,
 		proxy_bypass: false,
+		ft_auto_rebind: true,
+		bypass_targets: '',
 		fullcone: '0',
 		fullcone6: false,
 		tcpcca: 'cubic',
 		default_qdisc: 'auto',
 		conntrack_max: 0,
+		sysctl_profile: 'default',
+		bridger_enable: false,
+		irqbalance_enable: false,
 		packet_steering: '0',
 		steering_flows: 0,
 		preset: 'custom'
@@ -419,9 +424,21 @@ return view.extend({
 		var swFoHw = makeSwitch(false, function(v) { draft.fastpath_fo_hw = v; draft.preset = 'custom'; markDirty(); syncVisibility(); });
 		var swFoHw6 = makeSwitch(true, function(v) { draft.fastpath_fo_hw_ipv6 = v; draft.preset = 'custom'; markDirty(); });
 		var swWed = makeSwitch(false, function(v) { draft.fastpath_mh_eth_hnat_wed = v; draft.preset = 'custom'; markDirty(); });
-		var wedDescEl = E('div', { 'class': 'zta-form-desc' }, '开启联发科 Wi-Fi 6/7 无线硬件分载（自动持久化至 /etc/modules.d/）');
+		var wedDescEl = E('div', { 'class': 'zta-form-desc' }, '开启联发科 Wi-Fi 6/7 无线硬件分载（持久化至 /etc/modules.d/；开启后会绕过部分 Wi-Fi AQL 队列调度，多终端延迟优先可保持关闭）');
 		var swProxyBypass = makeSwitch(false, function(v) { draft.proxy_bypass = v; draft.preset = 'custom'; markDirty(); });
 		var proxyBypassDescEl = E('div', { 'class': 'zta-form-desc' }, '在 fw4 forward 链流分载前自动跳过带 meta/ct mark 的透明代理或策略路由连接');
+		var swFtAutoRebind = makeSwitch(true, function(v) { draft.ft_auto_rebind = v; draft.preset = 'custom'; markDirty(); });
+		var inpBypassTargets = E('input', {
+			'type': 'text',
+			'class': 'zta-input',
+			'placeholder': '如 192.168.1.50, udp:443, 51820',
+			'autocomplete': 'off'
+		});
+		inpBypassTargets.addEventListener('input', function() {
+			draft.bypass_targets = inpBypassTargets.value;
+			draft.preset = 'custom';
+			markDirty();
+		});
 		var swFcBr = makeSwitch(true, function(v) { draft.fastpath_fc_br = v; draft.preset = 'custom'; markDirty(); });
 		var swFc6 = makeSwitch(true, function(v) { draft.fastpath_fc_ipv6 = v; draft.preset = 'custom'; markDirty(); });
 		var swMhEth = makeSwitch(true, function(v) { draft.fastpath_mh_eth_hnat = v; draft.preset = 'custom'; markDirty(); syncVisibility(); });
@@ -464,6 +481,22 @@ return view.extend({
 				proxyBypassDescEl
 			]),
 			E('div', { 'class': 'zta-form-ctrl' }, [ swProxyBypass.node ])
+		]);
+
+		var rowFtAutoRebind = E('div', { 'class': 'zta-form-row' }, [
+			E('div', { 'class': 'zta-form-info' }, [
+				E('div', { 'class': 'zta-form-title' }, '接口变动自动重绑流表 (自愈)'),
+				E('div', { 'class': 'zta-form-desc' }, 'Wi-Fi 重载、DFS 切信道或 5G 网卡重连后若缺失于 fw4 flowtable，自动防抖重载恢复满速')
+			]),
+			E('div', { 'class': 'zta-form-ctrl' }, [ swFtAutoRebind.node ])
+		]);
+
+		var rowBypassTargets = E('div', { 'class': 'zta-form-row' }, [
+			E('div', { 'class': 'zta-form-info' }, [
+				E('div', { 'class': 'zta-form-title' }, '自定义流分载旁路白名单'),
+				E('div', { 'class': 'zta-form-desc' }, '逗号分隔 IPv4/CIDR 或端口（如 192.168.1.50, udp:443, tcp:22, 51820），命中流量不走流分载')
+			]),
+			E('div', { 'class': 'zta-form-ctrl' }, [ inpBypassTargets ])
 		]);
 
 		var rowFcBr = E('div', { 'class': 'zta-form-row' }, [
@@ -514,6 +547,8 @@ return view.extend({
 				rowFoHw6,
 				rowWed,
 				rowProxyBypass,
+				rowFtAutoRebind,
+				rowBypassTargets,
 				rowFcBr,
 				rowFc6,
 				rowMhEth,
@@ -534,6 +569,13 @@ return view.extend({
 			E('option', { 'value': '131072' }, '131,072（大内存高并发）')
 		]);
 		var ctMaxDescEl = E('div', { 'class': 'zta-form-desc' }, '防止代理/BT 高并发导致连接表打满丢包，持久化写入 /etc/sysctl.d/');
+		var selSysctlProfile = E('select', { 'class': 'zta-select' }, [
+			E('option', { 'value': 'default' }, '系统默认 (不调优)'),
+			E('option', { 'value': 'balanced_5g' }, '5G 与代理均衡 (推荐)'),
+			E('option', { 'value': 'aggressive_proxy' }, '高并发激进回收 (8MB 缓冲)')
+		]);
+		var swBridger = makeSwitch(false, function(v) { draft.bridger_enable = v; draft.preset = 'custom'; markDirty(); });
+		var swIrqbalance = makeSwitch(false, function(v) { draft.irqbalance_enable = v; draft.preset = 'custom'; markDirty(); });
 		var selPs = E('select', { 'class': 'zta-select' });
 		var selFlows = E('select', { 'class': 'zta-select' }, [
 			E('option', { 'value': '0' }, '默认关闭 (0)'),
@@ -546,6 +588,7 @@ return view.extend({
 		selCca.addEventListener('change', function() { draft.tcpcca = selCca.value; draft.preset = 'custom'; markDirty(); });
 		selQdisc.addEventListener('change', function() { draft.default_qdisc = selQdisc.value; draft.preset = 'custom'; markDirty(); });
 		selCtMax.addEventListener('change', function() { draft.conntrack_max = parseInt(selCtMax.value, 10) || 0; draft.preset = 'custom'; markDirty(); });
+		selSysctlProfile.addEventListener('change', function() { draft.sysctl_profile = selSysctlProfile.value; draft.preset = 'custom'; markDirty(); });
 		selPs.addEventListener('change', function() { draft.packet_steering = selPs.value; draft.preset = 'custom'; markDirty(); syncVisibility(); });
 		selFlows.addEventListener('change', function() { draft.steering_flows = parseInt(selFlows.value, 10) || 0; draft.preset = 'custom'; markDirty(); });
 
@@ -589,6 +632,30 @@ return view.extend({
 			E('div', { 'class': 'zta-form-ctrl' }, [ selCtMax ])
 		]);
 
+		var rowSysctlProfile = E('div', { 'class': 'zta-form-row' }, [
+			E('div', { 'class': 'zta-form-info' }, [
+				E('div', { 'class': 'zta-form-title' }, '连接超时与 TCP 缓冲配置档'),
+				E('div', { 'class': 'zta-form-desc' }, '优化 Conntrack TCP/UDP 老化时间、TCP Fast Open 与收发缓冲上限，减少高并发内存占用')
+			]),
+			E('div', { 'class': 'zta-form-ctrl' }, [ selSysctlProfile ])
+		]);
+
+		var rowBridger = E('div', { 'class': 'zta-form-row' }, [
+			E('div', { 'class': 'zta-form-info' }, [
+				E('div', { 'class': 'zta-form-title' }, 'bridger 二层硬件加速服务'),
+				E('div', { 'class': 'zta-form-desc' }, '开启后同网段 Wi-Fi ↔ LAN 局域网互传亦可走硬件卸载通道')
+			]),
+			E('div', { 'class': 'zta-form-ctrl' }, [ swBridger.node ])
+		]);
+
+		var rowIrqbalance = E('div', { 'class': 'zta-form-row' }, [
+			E('div', { 'class': 'zta-form-info' }, [
+				E('div', { 'class': 'zta-form-title' }, 'irqbalance 多核中断均衡'),
+				E('div', { 'class': 'zta-form-desc' }, '自动将网卡/无线硬件中断分散至多核 CPU，配合 Packet Steering 避免单核跑满')
+			]),
+			E('div', { 'class': 'zta-form-ctrl' }, [ swIrqbalance.node ])
+		]);
+
 		var rowPs = E('div', { 'class': 'zta-form-row' }, [
 			E('div', { 'class': 'zta-form-info' }, [
 				E('div', { 'class': 'zta-form-title' }, '多核数据包引导 (Packet Steering)'),
@@ -615,8 +682,11 @@ return view.extend({
 				rowCca,
 				rowQdisc,
 				rowCtMax,
+				rowSysctlProfile,
 				rowPs,
-				rowFlows
+				rowFlows,
+				rowBridger,
+				rowIrqbalance
 			])
 		]);
 
@@ -659,12 +729,14 @@ return view.extend({
 		var ctBarFill = E('div', { 'class': 'zta-bar-fill', 'style': 'width:0%;' });
 		var offloadRatioPill = E('span', { 'class': 'zta-pill' }, '—');
 		var offloadBarFill = E('div', { 'class': 'zta-bar-fill is-ok', 'style': 'width:0%;' });
+		var offloadBreakdownWall = E('div', { 'class': 'zta-chip-wall zta-offload-breakdown' });
 		var offloadBox = E('div', { 'class': 'zta-offload-row', 'style': 'display:none;' }, [
 			E('div', { 'class': 'zta-offload-head' }, [
 				E('span', { 'class': 'zta-sec-sub' }, '实时流分载命中率 ([OFFLOAD] 活跃流占比)'),
 				offloadRatioPill
 			]),
-			E('div', { 'class': 'zta-bar-track' }, [ offloadBarFill ])
+			E('div', { 'class': 'zta-bar-track' }, [ offloadBarFill ]),
+			offloadBreakdownWall
 		]);
 		var hwStackWall = E('div', { 'class': 'zta-chip-wall', 'style': 'margin-top:12px;' });
 
@@ -898,6 +970,8 @@ return view.extend({
 			rowFoHw6.style.display = (fp === 'flow_offloading' && f.offloading_hw && f.offloading_hw_ipv6 && draft.fastpath_fo_hw) ? 'flex' : 'none';
 			rowWed.style.display = (fp === 'flow_offloading' && f.offloading_hw && f.wed && draft.fastpath_fo_hw) ? 'flex' : 'none';
 			rowProxyBypass.style.display = (fp === 'flow_offloading' && f.proxy_bypass) ? 'flex' : 'none';
+			rowFtAutoRebind.style.display = (fp === 'flow_offloading') ? 'flex' : 'none';
+			rowBypassTargets.style.display = (fp === 'flow_offloading' && f.proxy_bypass) ? 'flex' : 'none';
 			rowFcBr.style.display = (fp === 'fast_classifier') ? 'flex' : 'none';
 			rowFc6.style.display = (fp === 'fast_classifier') ? 'flex' : 'none';
 			rowMhEth.style.display = (fp === 'mediatek_hnat') ? 'flex' : 'none';
@@ -909,6 +983,8 @@ return view.extend({
 			rowQdisc.style.display = (f.qdisc_supported && Array.isArray(f.qdiscs) && f.qdiscs.length > 0) ? 'flex' : 'none';
 			rowPs.style.display = f.packet_steering ? 'flex' : 'none';
 			rowFlows.style.display = (f.packet_steering && f.packet_steering_all_cpus && draft.packet_steering !== '0') ? 'flex' : 'none';
+			rowBridger.style.display = f.bridger_installed ? 'flex' : 'none';
+			rowIrqbalance.style.display = f.irqbalance_installed ? 'flex' : 'none';
 		}
 
 		function syncDraftToControls() {
@@ -924,6 +1000,8 @@ return view.extend({
 			swFoHw6.input.checked = !!draft.fastpath_fo_hw_ipv6;
 			swWed.input.checked = !!draft.fastpath_mh_eth_hnat_wed;
 			swProxyBypass.input.checked = !!draft.proxy_bypass;
+			swFtAutoRebind.input.checked = draft.ft_auto_rebind !== false;
+			inpBypassTargets.value = draft.bypass_targets || '';
 			swFcBr.input.checked = !!draft.fastpath_fc_br;
 			swFc6.input.checked = !!draft.fastpath_fc_ipv6;
 			swMhEth.input.checked = !!draft.fastpath_mh_eth_hnat;
@@ -960,6 +1038,9 @@ return view.extend({
 			if (!selCtMax.querySelector('option[value="' + ctStr + '"]'))
 				selCtMax.appendChild(E('option', { 'value': ctStr }, ctStr + ' (自定义)'));
 			selCtMax.value = ctStr;
+			selSysctlProfile.value = draft.sysctl_profile || 'default';
+			swBridger.input.checked = !!draft.bridger_enable;
+			swIrqbalance.input.checked = !!draft.irqbalance_enable;
 
 			selPs.innerHTML = '';
 			selPs.appendChild(E('option', { 'value': '0' }, '关闭'));
@@ -1091,7 +1172,8 @@ return view.extend({
 			if (f.wed) {
 				wedDescEl.textContent = '驱动 ' + (f.wed_module || 'mt7915e') +
 					' · 内核当前：' + (st.wed_kernel ? '已启用' : '未启用') +
-					(st.wed_reboot_required ? '（启动参数已更新，重启后生效）' : '（写入 /etc/modules.d/ 持久化）');
+					(st.wed_reboot_required ? '（启动参数已更新，重启后生效）' : '（写入 /etc/modules.d/ 持久化）') +
+					' · 注意：开启 WED 会绕过部分 Wi-Fi AQL 队列调度，多终端延迟优先可保持关闭';
 			}
 			proxyBypassDescEl.textContent = st.proxy_bypass_live
 				? '状态：已在 inet fw4 forward 链生效（位于 flow offload @ft 之前），自动跳过带 meta/ct mark 的代理流'
@@ -1120,6 +1202,10 @@ return view.extend({
 					actWrap.appendChild(btnSyncFw);
 					actWrap.appendChild(btnApplyTa);
 					rowChildren.push(actWrap);
+				} else if (c.action_type === 'reload_rules') {
+					var btnRebind = E('button', { 'class': 'zta-btn zta-btn-primary zta-btn-sm', 'type': 'button' }, '一键重绑并重载 fw4');
+					btnRebind.addEventListener('click', function() { btnReload.click(); });
+					rowChildren.push(btnRebind);
 				} else if (c.recommended_preset) {
 					var btnRec = E('button', { 'class': 'zta-btn zta-btn-primary zta-btn-sm', 'type': 'button' }, '一键应用推荐预设');
 					btnRec.addEventListener('click', function() { applyPreset(c.recommended_preset); });
@@ -1140,7 +1226,8 @@ return view.extend({
 			var devDetails = (Array.isArray(diag.flowtable_device_details) && diag.flowtable_device_details.length)
 				? diag.flowtable_device_details
 				: (diag.flowtable_devices || []).map(function(d) { return { name: d, driver: null, hw_capable: true }; });
-			if (devDetails.length === 0) {
+			var missingDevs = Array.isArray(diag.flowtable_missing_devices) ? diag.flowtable_missing_devices : [];
+			if (devDetails.length === 0 && missingDevs.length === 0) {
 				ftDevicesWall.appendChild(E('span', { 'class': 'zta-sec-sub' }, '当前无已绑定流分载接口'));
 			} else {
 				devDetails.forEach(function(d) {
@@ -1148,6 +1235,9 @@ return view.extend({
 					ftDevicesWall.appendChild(E('span', {
 						'class': 'zta-chip' + (d.hw_capable === false ? ' is-warn' : '')
 					}, label));
+				});
+				missingDevs.forEach(function(md) {
+					ftDevicesWall.appendChild(E('span', { 'class': 'zta-chip is-err' }, '缺失：' + md + ' (未绑定)'));
 				});
 			}
 
@@ -1168,6 +1258,19 @@ return view.extend({
 				offloadRatioPill.textContent = opct + '% (' + ct.offload_count + ' / ' + ct.offload_total + ' 流' + hwHint + ')';
 				offloadRatioPill.className = 'zta-pill ' + (opct > 0 ? 'is-ok' : '');
 				offloadBarFill.style.width = Math.max(opct > 0 ? 4 : 0, Math.min(100, opct)) + '%';
+				offloadBreakdownWall.innerHTML = '';
+				if (ct.tcp_total > 0) {
+					offloadBreakdownWall.appendChild(E('span', { 'class': 'zta-chip' },
+						'TCP 分载 ' + (ct.tcp_offload_pct != null ? ct.tcp_offload_pct : 0) + '% (' + ct.tcp_offload + '/' + ct.tcp_total + ')'));
+				}
+				if (ct.udp_total > 0) {
+					offloadBreakdownWall.appendChild(E('span', { 'class': 'zta-chip' },
+						'UDP 分载 ' + (ct.udp_offload_pct != null ? ct.udp_offload_pct : 0) + '% (' + ct.udp_offload + '/' + ct.udp_total + ')'));
+				}
+				if (ct.unoffloaded_marked > 0) {
+					offloadBreakdownWall.appendChild(E('span', { 'class': 'zta-chip is-warn' },
+						'标记旁路未分载 ' + ct.unoffloaded_marked));
+				}
 			} else {
 				offloadBox.style.display = 'none';
 			}
@@ -1204,6 +1307,8 @@ return view.extend({
 			}
 			if (env.sqm_active)
 				envProxiesWall.appendChild(E('span', { 'class': 'zta-pill is-warn' }, 'SQM QoS 已启用'));
+			if (env.xlat_active)
+				envProxiesWall.appendChild(E('span', { 'class': 'zta-pill is-warn' }, '464XLAT / CLAT (' + (env.xlat_devs || []).join(', ') + ')'));
 
 			envTablesWall.innerHTML = '';
 			var tbs = diag.nft_tables || [];

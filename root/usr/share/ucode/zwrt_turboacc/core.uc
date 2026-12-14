@@ -10,7 +10,7 @@
 import * as fs from 'fs';
 import * as uci from 'uci';
 
-export const VERSION = '1.3.0';
+export const VERSION = '1.4.0';
 const CONFIG = 'turboacc';
 const SECTION = 'config';
 const FWCONFIG = 'firewall';
@@ -38,6 +38,28 @@ const MTK_COMPAT = /mediatek,mt(7621|7622|7623|7629|7981|7986|7988|2701)/;
 const HW_UNSUPPORTED_DRIVERS = /^(cdc_|rndis_|qmi_|ax88|r8152|asix|usbnet|sierra_|huawei_|mtk_t7xx|fm350|tun|wireguard|veth|ppp|bridge)/i;
 const HW_UNSUPPORTED_DEVNAMES = /^(wwan|usb|tun|utun|openbox-tun|singtun|wg|tailscale|ppp|docker|veth|mihomo)/i;
 const BBR_PACING_QDISCS = { fq: true, fq_codel: true, cake: true };
+const FT_FORWARDABLE_DEV = /^(eth|lan|wan|phy[0-9]+-ap|wlan|rax|ra[0-9]|wwan|usb)/i;
+const FT_IGNORE_DEV = /^(lo|br-|ifb|tun|utun|openbox-tun|singtun|mihomo|wg|tailscale|docker|veth|464-|clat|sit|gre|ip6tnl|teql|dummy|bond|erspan)/i;
+
+const SYSCTL_PROFILES = {
+	default: {},
+	balanced_5g: {
+		'net.netfilter.nf_conntrack_tcp_timeout_established': '1800',
+		'net.netfilter.nf_conntrack_udp_timeout': '30',
+		'net.netfilter.nf_conntrack_udp_timeout_stream': '90',
+		'net.ipv4.tcp_fastopen': '3',
+		'net.core.rmem_max': '4194304',
+		'net.core.wmem_max': '4194304'
+	},
+	aggressive_proxy: {
+		'net.netfilter.nf_conntrack_tcp_timeout_established': '600',
+		'net.netfilter.nf_conntrack_udp_timeout': '20',
+		'net.netfilter.nf_conntrack_udp_timeout_stream': '60',
+		'net.ipv4.tcp_fastopen': '3',
+		'net.core.rmem_max': '8388608',
+		'net.core.wmem_max': '8388608'
+	}
+};
 
 export const PRESETS = {
 	direct_hw: {
@@ -621,6 +643,12 @@ function read_conntrack() {
 	let hw_offload_count = 0;
 	let offload_total = 0;
 	let offload_pct = null;
+	let tcp_total = 0;
+	let tcp_offload = 0;
+	let udp_total = 0;
+	let udp_offload = 0;
+	let unoffloaded_marked = 0;
+	let unoffloaded_other = 0;
 
 	// Scan /proc/net/nf_conntrack directly (0 forks) when table size is moderate
 	if (count == null || count <= 4000) {
@@ -631,17 +659,33 @@ function read_conntrack() {
 				if (length(line) < 10)
 					continue;
 				offload_total++;
-				if (index(line, '[HW_OFFLOAD]') >= 0) {
+				let is_tcp = index(line, ' tcp ') >= 0;
+				let is_udp = !is_tcp && index(line, ' udp ') >= 0;
+				if (is_tcp) tcp_total++;
+				else if (is_udp) udp_total++;
+
+				let is_hw = index(line, '[HW_OFFLOAD]') >= 0;
+				let is_off = is_hw || index(line, '[OFFLOAD]') >= 0;
+				if (is_off) {
 					offload_count++;
-					hw_offload_count++;
-				} else if (index(line, '[OFFLOAD]') >= 0) {
-					offload_count++;
+					if (is_hw) hw_offload_count++;
+					if (is_tcp) tcp_offload++;
+					else if (is_udp) udp_offload++;
+				} else {
+					let mm = match(line, /\bmark=([0-9]+)/);
+					if (mm && mm[1] != '0')
+						unoffloaded_marked++;
+					else
+						unoffloaded_other++;
 				}
 			}
 			if (offload_total > 0)
 				offload_pct = int(((offload_count * 100.0) / (offload_total * 1.0)) + 0.5);
 		}
 	}
+
+	let tcp_offload_pct = tcp_total > 0 ? int(((tcp_offload * 100.0) / (tcp_total * 1.0)) + 0.5) : null;
+	let udp_offload_pct = udp_total > 0 ? int(((udp_offload * 100.0) / (udp_total * 1.0)) + 0.5) : null;
 
 	return {
 		count: count,
@@ -653,7 +697,15 @@ function read_conntrack() {
 		offload_count: offload_count,
 		hw_offload_count: hw_offload_count,
 		offload_total: offload_total,
-		offload_pct: offload_pct
+		offload_pct: offload_pct,
+		tcp_total: tcp_total,
+		tcp_offload: tcp_offload,
+		tcp_offload_pct: tcp_offload_pct,
+		udp_total: udp_total,
+		udp_offload: udp_offload,
+		udp_offload_pct: udp_offload_pct,
+		unoffloaded_marked: unoffloaded_marked,
+		unoffloaded_other: unoffloaded_other
 	};
 }
 
@@ -689,6 +741,28 @@ export function classify_flowtable_devices(devices) {
 			push(unsupported, item);
 	}
 	return { details: details, unsupported: unsupported };
+}
+
+export function detect_missing_flowtable_devices(ft_devices) {
+	if (!ft_devices || length(ft_devices) == 0)
+		return [];
+	let ft_set = {};
+	for (let d in ft_devices)
+		ft_set[d] = true;
+	let missing = [];
+	let net_devs = fs.lsdir(sp('/sys/class/net')) || [];
+	for (let dev in net_devs) {
+		if (ft_set[dev])
+			continue;
+		if (match(dev, FT_IGNORE_DEV) != null)
+			continue;
+		if (match(dev, FT_FORWARDABLE_DEV) == null)
+			continue;
+		let state = read_text('/sys/class/net/' + dev + '/operstate');
+		if (state == 'up')
+			push(missing, dev);
+	}
+	return missing;
 }
 
 export function read_mtk_ppe() {
@@ -801,9 +875,12 @@ export function detect_environment(nft_info, c) {
 	}
 
 	let net_devs = fs.lsdir(sp('/sys/class/net')) || [];
+	let xlat_devs = [];
 	for (let dev in net_devs) {
 		if (match(dev, /^(openbox-tun|utun|Meta|singtun|tun-proxy|mihomo)/i))
 			add_proxy('tun:' + dev, 'TUN 透明代理 (' + dev + ')', 'iface ' + dev, 'tun');
+		if (match(dev, /^(464-|clat)/i))
+			push(xlat_devs, dev);
 	}
 
 	let sqm_active = false;
@@ -820,7 +897,9 @@ export function detect_environment(nft_info, c) {
 		proxies: proxies,
 		proxy_active: length(proxies) > 0,
 		proxy_modes: { has_tun: has_tun, has_tproxy: has_tproxy },
-		sqm_active: sqm_active
+		sqm_active: sqm_active,
+		xlat_active: length(xlat_devs) > 0,
+		xlat_devs: xlat_devs
 	};
 }
 
@@ -888,9 +967,13 @@ export function read_settings(c_override) {
 	let fo_hw_ipv6 = c.get(CONFIG, SECTION, 'fastpath_fo_hw_ipv6');
 	let fullcone = c.get(CONFIG, SECTION, 'fullcone') ?? '0';
 	let ps = read_packet_steering(c);
+	let br = read_bridger();
+	let irq = read_irqbalance(c);
 	let qdisc = c.get(CONFIG, SECTION, 'default_qdisc') ?? 'auto';
 	let ct_raw = c.get(CONFIG, SECTION, 'conntrack_max');
 	let ct_max = (ct_raw != null && match('' + ct_raw, /^\d+$/)) ? int(ct_raw) : 0;
+	let sp_raw = c.get(CONFIG, SECTION, 'sysctl_profile') ?? 'default';
+	let sysctl_profile = SYSCTL_PROFILES[sp_raw] ? sp_raw : 'default';
 
 	return {
 		fastpath: normalize_fastpath(c.get(CONFIG, SECTION, 'fastpath') ?? 'disabled'),
@@ -902,11 +985,16 @@ export function read_settings(c_override) {
 		fastpath_mh_eth_hnat_v6: boolval(c.get(CONFIG, SECTION, 'fastpath_mh_eth_hnat_v6') ?? '1'),
 		fastpath_mh_eth_hnat_wed: boolval(c.get(CONFIG, SECTION, 'fastpath_mh_eth_hnat_wed')),
 		proxy_bypass: boolval(c.get(CONFIG, SECTION, 'proxy_bypass')),
+		ft_auto_rebind: boolval(c.get(CONFIG, SECTION, 'ft_auto_rebind') ?? '1'),
+		bypass_targets: trim('' + (c.get(CONFIG, SECTION, 'bypass_targets') ?? '')),
 		fullcone: (fullcone == '1' || fullcone == '2') ? fullcone : '0',
 		fullcone6: boolval(c.get(CONFIG, SECTION, 'fullcone6')),
 		tcpcca: c.get(CONFIG, SECTION, 'tcpcca') ?? 'cubic',
 		default_qdisc: qdisc,
 		conntrack_max: ct_max,
+		sysctl_profile: sysctl_profile,
+		bridger_enable: br.running,
+		irqbalance_enable: irq.enabled,
 		packet_steering: ps.mode,
 		steering_flows: ps.steering_flows,
 		preset: c.get(CONFIG, SECTION, 'preset') ?? 'custom'
@@ -997,11 +1085,14 @@ export function migrate_settings(cursor) {
 			fastpath_mh_eth_hnat_v6: '1',
 			fastpath_mh_eth_hnat_wed: boolval(old.hw_wed) ? '1' : '0',
 			proxy_bypass: '0',
+			ft_auto_rebind: '1',
+			bypass_targets: '',
 			fullcone: !boolval(old.fullcone_nat) ? '0' : (features.fullcone_nft ? '1' : (features.fullcone_broadcom ? '2' : '0')),
 			fullcone6: '0',
 			tcpcca: boolval(old.bbr_cca) ? 'bbr' : 'cubic',
 			default_qdisc: 'auto',
-			conntrack_max: '0'
+			conntrack_max: '0',
+			sysctl_profile: 'default'
 		};
 		for (let key in values) {
 			if (cursor.get(CONFIG, SECTION, key) == null)
@@ -1131,20 +1222,94 @@ function desired_firewall(engine, settings, caps, features) {
 	return desired;
 }
 
-function sync_proxy_bypass_include(enable) {
-	let content =
-		'# Managed by ZWRT TurboACC — skip flowtable offload for policy/proxy marked flows\n' +
-		'insert rule inet fw4 forward ct state established,related ct mark != 0 accept comment "!zwrt-ta: Bypass offload for ct-marked proxy flows"\n' +
-		'insert rule inet fw4 forward ct state established,related meta mark != 0 accept comment "!zwrt-ta: Bypass offload for meta-marked proxy flows"\n';
+export function parse_bypass_targets(raw) {
+	let text = trim('' + (raw ?? ''));
+	if (length(text) == 0)
+		return { ok: true, rules: [], tokens: [], normalized: '' };
 
-	if (enable) {
-		let existing = read_raw(PROXY_BYPASS_NFT);
-		if (existing == content)
-			return false;
-		write_text(PROXY_BYPASS_NFT, content);
-		return true;
+	let parts = split(text, /[,\s;]+/);
+	let tokens = [];
+	let rules = [];
+	let seen = {};
+
+	for (let raw_tok in parts) {
+		let tok = lc(trim(raw_tok));
+		if (length(tok) == 0)
+			continue;
+		if (seen[tok])
+			continue;
+		if (length(tokens) >= 24)
+			return { ok: false, error: '自定义旁路目标最多支持 24 项' };
+
+		// 1. IPv4 or IPv4/CIDR
+		let ipm = match(tok, /^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})(\/([0-9]{1,2}))?$/);
+		if (ipm) {
+			let o1 = int(ipm[1]), o2 = int(ipm[2]), o3 = int(ipm[3]), o4 = int(ipm[4]);
+			let pfx = ipm[6] != null ? int(ipm[6]) : 32;
+			if (o1 > 255 || o2 > 255 || o3 > 255 || o4 > 255 || pfx < 1 || pfx > 32)
+				return { ok: false, error: '无效的 IPv4 / CIDR 地址：' + tok };
+			seen[tok] = true;
+			push(tokens, tok);
+			push(rules, 'insert rule inet fw4 forward ct state established,related ip saddr ' + tok + ' accept comment "!zwrt-ta: Custom bypass src ' + tok + '"');
+			push(rules, 'insert rule inet fw4 forward ct state established,related ip daddr ' + tok + ' accept comment "!zwrt-ta: Custom bypass dst ' + tok + '"');
+			continue;
+		}
+
+		// 2. tcp:port[-port] or udp:port[-port]
+		let pm = match(tok, /^(tcp|udp):([0-9]{1,5})(-([0-9]{1,5}))?$/);
+		if (pm) {
+			let proto = pm[1];
+			let p1 = int(pm[2]);
+			let p2 = pm[4] != null ? int(pm[4]) : p1;
+			if (p1 < 1 || p1 > 65535 || p2 < 1 || p2 > 65535 || p1 > p2)
+				return { ok: false, error: '无效的端口范围：' + tok };
+			let spec = p1 == p2 ? ('' + p1) : (p1 + '-' + p2);
+			seen[tok] = true;
+			push(tokens, proto + ':' + spec);
+			push(rules, 'insert rule inet fw4 forward ct state established,related ' + proto + ' dport ' + spec + ' accept comment "!zwrt-ta: Custom bypass ' + proto + ':' + spec + '"');
+			continue;
+		}
+
+		// 3. Bare port (applies to both tcp & udp)
+		let bm = match(tok, /^([0-9]{1,5})$/);
+		if (bm) {
+			let p = int(bm[1]);
+			if (p < 1 || p > 65535)
+				return { ok: false, error: '无效的端口号：' + tok };
+			seen[tok] = true;
+			push(tokens, '' + p);
+			push(rules, 'insert rule inet fw4 forward ct state established,related tcp dport ' + p + ' accept comment "!zwrt-ta: Custom bypass tcp:' + p + '"');
+			push(rules, 'insert rule inet fw4 forward ct state established,related udp dport ' + p + ' accept comment "!zwrt-ta: Custom bypass udp:' + p + '"');
+			continue;
+		}
+
+		return { ok: false, error: '无效的旁路目标：' + tok + '（支持 IPv4/CIDR、端口号或 tcp:端口 / udp:端口-端口）' };
 	}
-	return remove_file(PROXY_BYPASS_NFT);
+
+	return { ok: true, rules: rules, tokens: tokens, normalized: join(', ', tokens) };
+}
+
+function sync_proxy_bypass_include(enable_proxy_bypass, bypass_targets_raw) {
+	let parsed = parse_bypass_targets(bypass_targets_raw);
+	let custom_rules = parsed.ok ? parsed.rules : [];
+
+	if (!enable_proxy_bypass && length(custom_rules) == 0)
+		return remove_file(PROXY_BYPASS_NFT);
+
+	let lines = [ '# Managed by ZWRT TurboACC — skip flowtable offload for proxy marks & custom targets' ];
+	if (enable_proxy_bypass) {
+		push(lines, 'insert rule inet fw4 forward ct state established,related ct mark != 0 accept comment "!zwrt-ta: Bypass offload for ct-marked proxy flows"');
+		push(lines, 'insert rule inet fw4 forward ct state established,related meta mark != 0 accept comment "!zwrt-ta: Bypass offload for meta-marked proxy flows"');
+	}
+	for (let r in custom_rules)
+		push(lines, r);
+
+	let content = join('\n', lines) + '\n';
+	let existing = read_raw(PROXY_BYPASS_NFT);
+	if (existing == content)
+		return false;
+	write_text(PROXY_BYPASS_NFT, content);
+	return true;
 }
 
 function commit_firewall(desired, force_reload) {
@@ -1184,7 +1349,7 @@ function ensure_qdisc_loaded(wanted) {
 		system('modprobe sch_' + wanted + ' 2>/dev/null');
 }
 
-function apply_sysctl(cca_wanted, qdisc_wanted, ct_max) {
+function apply_sysctl(cca_wanted, qdisc_wanted, ct_max, sysctl_profile) {
 	ensure_cca_loaded(cca_wanted);
 	let loaded = read_cca_loaded();
 	let eff_cca = length(loaded) ? cca_value(cca_wanted, loaded) : null;
@@ -1215,6 +1380,16 @@ function apply_sysctl(cca_wanted, qdisc_wanted, ct_max) {
 		push(lines, 'net.core.default_qdisc=' + eff_qdisc);
 	if (eff_ct != null)
 		push(lines, 'net.netfilter.nf_conntrack_max=' + eff_ct);
+
+	let prof = SYSCTL_PROFILES[sysctl_profile || 'default'] || {};
+	for (let k in prof) {
+		let v = prof[k];
+		let proc_path = '/proc/sys/' + replace(k, /\./g, '/');
+		if (has_path(proc_path))
+			write_text(proc_path, v);
+		push(lines, k + '=' + v);
+	}
+
 	write_text(SYSCTL_CONF, join('\n', lines) + '\n');
 }
 
@@ -1266,7 +1441,8 @@ export function apply(force_fw_reload) {
 	}
 
 	let bypass_want = (engine == 'flow_offloading' && settings.proxy_bypass && features.proxy_bypass);
-	let bypass_changed = sync_proxy_bypass_include(bypass_want);
+	let custom_bypass_want = (engine == 'flow_offloading' && features.proxy_bypass) ? settings.bypass_targets : '';
+	let bypass_changed = sync_proxy_bypass_include(bypass_want, custom_bypass_want);
 
 	let desired = desired_firewall(engine, settings, caps, features);
 
@@ -1279,7 +1455,7 @@ export function apply(force_fw_reload) {
 		c.commit(CONFIG);
 
 	commit_firewall(desired, !!force_fw_reload || bypass_changed);
-	apply_sysctl(desired.tcpcca ?? settings.tcpcca, settings.default_qdisc, settings.conntrack_max);
+	apply_sysctl(desired.tcpcca ?? settings.tcpcca, settings.default_qdisc, settings.conntrack_max, settings.sysctl_profile);
 	invalidate_nft_cache();
 
 	return {
@@ -1293,7 +1469,7 @@ export function stop() {
 	let desired = {};
 
 	stop_engine('disabled');
-	let bypass_changed = sync_proxy_bypass_include(false);
+	let bypass_changed = sync_proxy_bypass_include(false, '');
 	remove_file(SYSCTL_CONF);
 
 	if (caps.flow_offloading)
@@ -1352,6 +1528,8 @@ export function defaults(force_reset) {
 	c.set(CONFIG, SECTION, 'fastpath_mh_eth_hnat_v6', '1');
 	c.set(CONFIG, SECTION, 'fastpath_mh_eth_hnat_wed', '0');
 	c.set(CONFIG, SECTION, 'proxy_bypass', '0');
+	c.set(CONFIG, SECTION, 'ft_auto_rebind', '1');
+	c.set(CONFIG, SECTION, 'bypass_targets', '');
 
 	if (features.fullcone_nft)
 		c.set(CONFIG, SECTION, 'fullcone', '1');
@@ -1364,6 +1542,7 @@ export function defaults(force_reset) {
 	c.set(CONFIG, SECTION, 'tcpcca', cca);
 	c.set(CONFIG, SECTION, 'default_qdisc', 'auto');
 	c.set(CONFIG, SECTION, 'conntrack_max', '0');
+	c.set(CONFIG, SECTION, 'sysctl_profile', 'default');
 	c.set(CONFIG, SECTION, 'preset', 'custom');
 	c.set(CONFIG, SECTION, 'initialized', '1');
 	c.commit(CONFIG);
@@ -1413,6 +1592,7 @@ export function status(nft_override) {
 	let br = read_bridger();
 	let irq = read_irqbalance(c);
 	let dev_info = classify_flowtable_devices(nft_info.flowtable_devices);
+	let missing_devs = nft_info.flowtable_present ? detect_missing_flowtable_devices(nft_info.flowtable_devices) : [];
 
 	let result = {
 		engine: null,
@@ -1421,6 +1601,7 @@ export function status(nft_override) {
 		hw_fallback: false,
 		flowtable_devices: nft_info.flowtable_devices,
 		flowtable_device_details: dev_info.details,
+		flowtable_missing_devices: missing_devs,
 		hw_unsupported_devices: dev_info.unsupported,
 		fullcone: null,
 		fullcone6: nft_info.fullcone6_live,
@@ -1501,6 +1682,29 @@ export function build_conflicts(features, st, cfg, env, drifts) {
 			detail: '以下项在「网络 → 防火墙」与 TurboACC 中不一致：' + join('；', items) + '。可点击同步以对齐配置。',
 			action_type: 'sync_firewall',
 			recommended_preset: null
+		});
+	}
+
+	// 1b. fw4 flowtable missing UP interfaces (Wi-Fi reload / DFS / 5G reconnect)
+	if (cfg.fastpath == 'flow_offloading' && st.engine == 'flow_offloading' && length(st.flowtable_missing_devices || []) > 0) {
+		push(list, {
+			severity: 'warn',
+			code: 'flowtable_missing_devs',
+			title: '检测到活跃接口未绑定至 fw4 流分载表（' + join(' / ', st.flowtable_missing_devices) + '）',
+			detail: 'Wi-Fi 重载、DFS 信道切换或 5G 网卡重连后，fw4 flowtable 可能丢失接口绑定导致静默降速。点击右侧可一键重绑，或开启「接口变动自动重绑流表」实现自愈。',
+			action_type: 'reload_rules',
+			recommended_preset: null
+		});
+	}
+
+	// 1c. 464XLAT / CLAT virtual interface + Hardware Offload incompatibility
+	if (env.xlat_active && cfg.fastpath == 'flow_offloading' && cfg.fastpath_fo_hw) {
+		push(list, {
+			severity: 'warn',
+			code: 'xlat_hw_offload',
+			title: '检测到 464XLAT / CLAT 隧道接口（' + join(' / ', env.xlat_devs || []) + '）与硬件分载冲突风险',
+			detail: '464XLAT 虚拟隧道接口无法直接走 SoC 硬件流表，开启硬件流分载可能导致 IPv4-over-IPv6 断流或丢包，建议改用软件流分载。',
+			recommended_preset: 'proxy_compat'
 		});
 	}
 
@@ -1672,6 +1876,7 @@ export function build_summary() {
 			hw_offload_flag: nft_info.hw_offload_flag,
 			flowtable_devices: nft_info.flowtable_devices,
 			flowtable_device_details: st.flowtable_device_details,
+			flowtable_missing_devices: st.flowtable_missing_devices,
 			fullcone_zones: nft_info.fullcone_zones,
 			proxy_bypass_live: nft_info.proxy_bypass_live,
 			sysctl_persisted: st.sysctl_persisted,
@@ -1749,6 +1954,15 @@ export function validate_and_apply_config(patch) {
 	if (next_sf < 0 || next_sf > 4096)
 		return { ok: false, error: 'RFS 流表深度须在 0..4096 之间' };
 
+	let next_sp = ('sysctl_profile' in patch) ? trim('' + patch.sysctl_profile) : cur.sysctl_profile;
+	if (!SYSCTL_PROFILES[next_sp])
+		return { ok: false, error: '不支持的内核连接表与缓冲配置档：' + next_sp };
+
+	let next_bt_raw = ('bypass_targets' in patch) ? ('' + patch.bypass_targets) : cur.bypass_targets;
+	let parsed_bt = parse_bypass_targets(next_bt_raw);
+	if (!parsed_bt.ok)
+		return { ok: false, error: parsed_bt.error };
+
 	let next_preset = ('preset' in patch) ? ('' + patch.preset) : 'custom';
 	if (next_preset != 'direct_hw' && next_preset != 'proxy_compat' && next_preset != 'gaming_nat1' && next_preset != 'clean_bbr' && next_preset != 'custom')
 		next_preset = 'custom';
@@ -1763,14 +1977,47 @@ export function validate_and_apply_config(patch) {
 	c.set(CONFIG, SECTION, 'fastpath_mh_eth_hnat_v6', boolval('fastpath_mh_eth_hnat_v6' in patch ? patch.fastpath_mh_eth_hnat_v6 : cur.fastpath_mh_eth_hnat_v6) ? '1' : '0');
 	c.set(CONFIG, SECTION, 'fastpath_mh_eth_hnat_wed', boolval('fastpath_mh_eth_hnat_wed' in patch ? patch.fastpath_mh_eth_hnat_wed : cur.fastpath_mh_eth_hnat_wed) ? '1' : '0');
 	c.set(CONFIG, SECTION, 'proxy_bypass', boolval('proxy_bypass' in patch ? patch.proxy_bypass : cur.proxy_bypass) ? '1' : '0');
+	c.set(CONFIG, SECTION, 'ft_auto_rebind', boolval('ft_auto_rebind' in patch ? patch.ft_auto_rebind : cur.ft_auto_rebind) ? '1' : '0');
+	c.set(CONFIG, SECTION, 'bypass_targets', parsed_bt.normalized);
 	c.set(CONFIG, SECTION, 'fullcone', next_fc);
 	c.set(CONFIG, SECTION, 'fullcone6', boolval('fullcone6' in patch ? patch.fullcone6 : cur.fullcone6) ? '1' : '0');
 	c.set(CONFIG, SECTION, 'tcpcca', next_cca);
 	c.set(CONFIG, SECTION, 'default_qdisc', next_qdisc);
 	c.set(CONFIG, SECTION, 'conntrack_max', '' + next_ct);
+	c.set(CONFIG, SECTION, 'sysctl_profile', next_sp);
 	c.set(CONFIG, SECTION, 'preset', next_preset);
 	c.set(CONFIG, SECTION, 'initialized', '1');
 	c.commit(CONFIG);
+
+	if (features.bridger_installed && ('bridger_enable' in patch)) {
+		let want_br = boolval(patch.bridger_enable);
+		if (want_br != cur.bridger_enable) {
+			if (want_br)
+				system('/etc/init.d/bridger enable >/dev/null 2>&1; /etc/init.d/bridger start >/dev/null 2>&1');
+			else
+				system('/etc/init.d/bridger stop >/dev/null 2>&1; /etc/init.d/bridger disable >/dev/null 2>&1');
+		}
+	}
+
+	if (features.irqbalance_installed && ('irqbalance_enable' in patch)) {
+		let want_irq = boolval(patch.irqbalance_enable);
+		if (want_irq != cur.irqbalance_enable && has_path('/etc/config/irqbalance')) {
+			let irq_changed = false;
+			try {
+				c.foreach('irqbalance', 'irqbalance', function(sec) {
+					c.set('irqbalance', sec['.name'], 'enabled', want_irq ? '1' : '0');
+					irq_changed = true;
+				});
+			} catch (e) {}
+			if (irq_changed) {
+				c.commit('irqbalance');
+				if (want_irq)
+					system('/etc/init.d/irqbalance enable >/dev/null 2>&1; /etc/init.d/irqbalance restart >/dev/null 2>&1');
+				else
+					system('/etc/init.d/irqbalance stop >/dev/null 2>&1; /etc/init.d/irqbalance disable >/dev/null 2>&1');
+			}
+		}
+	}
 
 	let ps_changed = false;
 	if (features.packet_steering && (('packet_steering' in patch) || ('steering_flows' in patch))) {

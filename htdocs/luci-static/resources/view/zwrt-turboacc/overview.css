@@ -441,9 +441,24 @@
 	font-size: 13px;
 }
 
-.zta-select:focus {
+.zta-select:focus,
+.zta-input:focus {
 	outline: none;
 	border-color: var(--zt-brand);
+}
+
+.zta-input {
+	min-width: 210px;
+	max-width: 280px;
+	box-sizing: border-box;
+	padding: 7px 10px;
+	border-radius: 9px;
+	border: 1px solid var(--zt-line);
+	background-color: var(--zt-bg);
+	color: var(--zt-fg);
+	font-size: 12.5px;
+	font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+	box-shadow: var(--zw-input-shadow, none);
 }
 
 .zta-switch {
@@ -574,6 +589,16 @@
 	background: color-mix(in srgb, var(--zt-warn) 10%, var(--zt-sub));
 }
 
+.zta-chip.is-err {
+	color: var(--zt-err);
+	border-color: color-mix(in srgb, var(--zt-err) 46%, transparent);
+	background: color-mix(in srgb, var(--zt-err) 11%, var(--zt-sub));
+}
+
+.zta-offload-breakdown {
+	margin-top: 8px;
+}
+
 .zta-bar-track {
 	height: 8px;
 	border-radius: 999px;
@@ -649,7 +674,8 @@
 	.zta-preset-grid { grid-template-columns: 1fr; }
 	.zta-form-row { flex-direction: column; align-items: stretch; }
 	.zta-form-ctrl { justify-content: flex-start; }
-	.zta-select { width: 100%; max-width: none; }
+	.zta-select,
+	.zta-input { width: 100%; max-width: none; }
 }
 
 /* Theme v1.4.0 Compact Density Adaptation */
