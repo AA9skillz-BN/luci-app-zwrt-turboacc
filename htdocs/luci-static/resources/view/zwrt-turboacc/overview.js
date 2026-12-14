@@ -79,7 +79,7 @@ function injectCss() {
 	document.head.appendChild(E('link', {
 		'rel': 'stylesheet',
 		'data-zwrt-turboacc-css': '1',
-		'href': L.resource('view/zwrt-turboacc/overview.css') + '?v=1.1.1'
+		'href': L.resource('view/zwrt-turboacc/overview.css') + '?v=1.2.0'
 	}));
 }
 
@@ -542,6 +542,15 @@ return view.extend({
 
 		var ctCountText = E('span', { 'class': 'zta-pill' }, '—');
 		var ctBarFill = E('div', { 'class': 'zta-bar-fill', 'style': 'width:0%;' });
+		var offloadRatioPill = E('span', { 'class': 'zta-pill' }, '—');
+		var offloadBarFill = E('div', { 'class': 'zta-bar-fill is-ok', 'style': 'width:0%;' });
+		var offloadBox = E('div', { 'class': 'zta-offload-row', 'style': 'display:none;' }, [
+			E('div', { 'class': 'zta-offload-head' }, [
+				E('span', { 'class': 'zta-sec-sub' }, '实时流分载命中率 ([OFFLOAD] 活跃流占比)'),
+				offloadRatioPill
+			]),
+			E('div', { 'class': 'zta-bar-track' }, [ offloadBarFill ])
+		]);
 		var hwStackWall = E('div', { 'class': 'zta-chip-wall', 'style': 'margin-top:12px;' });
 
 		var envTablesWall = E('div', { 'class': 'zta-chip-wall' });
@@ -620,8 +629,9 @@ return view.extend({
 						E('h3', { 'class': 'zta-sec-title' }, 'Conntrack 与系统硬件加速栈'),
 						ctCountText
 					]),
-					E('div', { 'class': 'zta-sec-sub' }, '实时读取连接追踪负载、MTK PPE 硬件条目、bridger 与 irqbalance 状态'),
+					E('div', { 'class': 'zta-sec-sub' }, '实时读取连接追踪负载、分载命中率、MTK PPE 硬件条目、bridger 与 irqbalance 状态'),
 					E('div', { 'class': 'zta-bar-track' }, [ ctBarFill ]),
+					offloadBox,
 					hwStackWall
 				])
 			]),
@@ -876,20 +886,25 @@ return view.extend({
 			heroPills.appendChild(E('span', { 'class': 'zta-pill ' + (st.running ? 'is-ok' : 'is-warn') }, st.running ? 'fw4 规则就绪' : 'fw4 未运行'));
 			if (env.proxy_active)
 				heroPills.appendChild(E('span', { 'class': 'zta-pill is-info' }, '检测到透明代理'));
+			if (st.fm350_ttl_bypass_live)
+				heroPills.appendChild(E('span', { 'class': 'zta-pill is-info' }, 'FM350 TTL 旁路协同'));
 			if (env.sqm_active)
 				heroPills.appendChild(E('span', { 'class': 'zta-pill is-warn' }, '检测到 SQM QoS'));
 
 			// 4 KPI Cards
 			var ppe = st.mtk_ppe || {};
+			var hitStr = (ct.offload_available && ct.offload_total > 0 && ct.offload_pct != null)
+				? (' · 命中 ' + ct.offload_pct + '% (' + ct.offload_count + '/' + ct.offload_total + ')')
+				: '';
 			if (st.engine === 'flow_offloading') {
 				kpiEngineVal.textContent = st.hw ? '硬件分载' : '软件分载';
 				if (st.hw && ppe.available) {
-					kpiEngineSub.textContent = 'MTK PPE 硬件绑定 ' + (ppe.bound || 0) + ' 条流';
+					kpiEngineSub.textContent = 'MTK PPE 硬件绑定 ' + (ppe.bound || 0) + ' 条流' + hitStr;
 				} else if (st.hw_fallback) {
-					kpiEngineSub.textContent = '已请求硬件 · fw4 降级软分载';
+					kpiEngineSub.textContent = '已请求硬件 · fw4 降级软分载' + hitStr;
 				} else {
 					kpiEngineSub.textContent = '已接入 ' + (st.flowtable_devices ? st.flowtable_devices.length : 0) + ' 个接口' +
-						(st.proxy_bypass_live ? ' · 代理旁路保护中' : '');
+						(hitStr || (st.proxy_bypass_live ? ' · 代理旁路保护中' : ''));
 				}
 			} else {
 				kpiEngineVal.textContent = st.engine ? engineLabel(st.engine) : '未开启';
@@ -981,6 +996,17 @@ return view.extend({
 				ctBarFill.className = 'zta-bar-fill' + (pct >= 85 ? ' is-err' : (pct >= 75 ? ' is-warn' : ''));
 			} else {
 				ctCountText.textContent = '不可读';
+			}
+
+			if (ct.offload_available && ct.offload_total > 0 && ct.offload_pct != null) {
+				offloadBox.style.display = 'block';
+				var opct = ct.offload_pct;
+				var hwHint = ct.hw_offload_count > 0 ? (' · 含硬件 ' + ct.hw_offload_count) : '';
+				offloadRatioPill.textContent = opct + '% (' + ct.offload_count + ' / ' + ct.offload_total + ' 流' + hwHint + ')';
+				offloadRatioPill.className = 'zta-pill ' + (opct > 0 ? 'is-ok' : '');
+				offloadBarFill.style.width = Math.max(opct > 0 ? 4 : 0, Math.min(100, opct)) + '%';
+			} else {
+				offloadBox.style.display = 'none';
 			}
 
 			hwStackWall.innerHTML = '';

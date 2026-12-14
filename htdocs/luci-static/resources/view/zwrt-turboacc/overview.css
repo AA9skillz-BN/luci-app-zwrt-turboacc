@@ -590,12 +590,30 @@
 	transition: width .3s ease;
 }
 
+.zta-bar-fill.is-ok {
+	background: linear-gradient(90deg, var(--zt-ok), #34d399);
+}
+
 .zta-bar-fill.is-warn {
 	background: linear-gradient(90deg, var(--zt-warn), #fbbf24);
 }
 
 .zta-bar-fill.is-err {
 	background: linear-gradient(90deg, var(--zt-err), #f87171);
+}
+
+.zta-offload-row {
+	margin-top: 12px;
+	padding-top: 10px;
+	border-top: 1px dashed var(--zt-line);
+}
+
+.zta-offload-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	flex-wrap: wrap;
 }
 
 .zta-cap-grid {
@@ -633,3 +651,10 @@
 	.zta-form-ctrl { justify-content: flex-start; }
 	.zta-select { width: 100%; max-width: none; }
 }
+
+/* Theme v1.4.0 Compact Density Adaptation */
+html[data-density="compact"] .zta-page { gap: 10px; }
+html[data-density="compact"] .zta-card { padding: 12px 14px; }
+html[data-density="compact"] .zta-kpi { padding: 10px 12px; }
+html[data-density="compact"] .zta-form-row { padding-bottom: 8px; }
+html[data-density="compact"] .zta-preset-card { padding: 10px 12px; }

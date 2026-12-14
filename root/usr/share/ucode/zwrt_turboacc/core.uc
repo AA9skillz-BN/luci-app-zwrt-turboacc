@@ -10,7 +10,7 @@
 import * as fs from 'fs';
 import * as uci from 'uci';
 
-export const VERSION = '1.1.1';
+export const VERSION = '1.2.0';
 const CONFIG = 'turboacc';
 const SECTION = 'config';
 const FWCONFIG = 'firewall';
@@ -558,6 +558,22 @@ export function inspect_nftables() {
 	let offload_idx = index(fwd_raw || '', 'flow offload @ft');
 	let proxy_bypass_live = (bypass_idx >= 0) && (offload_idx < 0 || bypass_idx < offload_idx);
 
+	// Detect FM350 TTL/Hop Limit rewrite bypass rule in fw4 forward chain (zero extra forks)
+	let fm350_ttl_idx = index(fwd_raw || '', '!zwrt-fm350: ttl-bypass-offload');
+	let fm350_ttl_bypass_live = (fm350_ttl_idx >= 0) && (offload_idx < 0 || fm350_ttl_idx < offload_idx);
+	let fm350_ttl_dev = null;
+	if (fm350_ttl_bypass_live) {
+		for (let line in split(fwd_raw || '', '\n')) {
+			if (index(line, '!zwrt-fm350: ttl-bypass-offload') < 0)
+				continue;
+			let dm = match(line, /oifname\s+"([A-Za-z0-9_.-]+)"/);
+			if (dm) {
+				fm350_ttl_dev = dm[1];
+				break;
+			}
+		}
+	}
+
 	let result = {
 		flowtable_present: ft.present,
 		hw_offload_flag: ft.hw_offload_flag,
@@ -566,7 +582,9 @@ export function inspect_nftables() {
 		fullcone_live: fc_mode,
 		fullcone6_live: fc_ipv6,
 		fullcone_zones: fc_zones,
-		proxy_bypass_live: proxy_bypass_live
+		proxy_bypass_live: proxy_bypass_live,
+		fm350_ttl_bypass_live: fm350_ttl_bypass_live,
+		fm350_ttl_dev: fm350_ttl_dev
 	};
 	if (!is_mock)
 		_nftCache = { ts: now, data: result };
@@ -598,12 +616,44 @@ function read_conntrack() {
 	let pct = (count != null && max != null && max > 0)
 		? int(((count * 100.0) / (max * 1.0)) + 0.5)
 		: null;
+	let offload_available = false;
+	let offload_count = 0;
+	let hw_offload_count = 0;
+	let offload_total = 0;
+	let offload_pct = null;
+
+	// Scan /proc/net/nf_conntrack directly (0 forks) when table size is moderate
+	if (count == null || count <= 4000) {
+		let raw = read_raw('/proc/net/nf_conntrack');
+		if (raw != null) {
+			offload_available = true;
+			for (let line in split(raw, '\n')) {
+				if (length(line) < 10)
+					continue;
+				offload_total++;
+				if (index(line, '[HW_OFFLOAD]') >= 0) {
+					offload_count++;
+					hw_offload_count++;
+				} else if (index(line, '[OFFLOAD]') >= 0) {
+					offload_count++;
+				}
+			}
+			if (offload_total > 0)
+				offload_pct = int(((offload_count * 100.0) / (offload_total * 1.0)) + 0.5);
+		}
+	}
+
 	return {
 		count: count,
 		max: max,
 		pct: pct,
 		recommended_max: recommended_conntrack_max(),
-		mem_mib: read_mem_mib()
+		mem_mib: read_mem_mib(),
+		offload_available: offload_available,
+		offload_count: offload_count,
+		hw_offload_count: hw_offload_count,
+		offload_total: offload_total,
+		offload_pct: offload_pct
 	};
 }
 
@@ -1377,6 +1427,8 @@ export function status(nft_override) {
 		fullcone_zones: nft_info.fullcone_zones,
 		proxy_bypass_live: nft_info.proxy_bypass_live,
 		proxy_bypass_file: has_path(PROXY_BYPASS_NFT),
+		fm350_ttl_bypass_live: nft_info.fm350_ttl_bypass_live,
+		fm350_ttl_dev: nft_info.fm350_ttl_dev,
 		cca: read_text('/proc/sys/net/ipv4/tcp_congestion_control'),
 		qdisc: read_text('/proc/sys/net/core/default_qdisc'),
 		sysctl_persisted: has_path(SYSCTL_CONF),
@@ -1557,6 +1609,18 @@ export function build_conflicts(features, st, cfg, env, drifts) {
 			code: 'conntrack_low_for_proxy',
 			title: '代理环境下连接追踪上限偏低（' + ct.max + '）',
 			detail: '透明代理并发连接数较高，根据本机内存推荐将 Conntrack 上限调至 ' + ct.recommended_max + ' 以防止高峰期满表丢包。',
+			recommended_preset: null
+		});
+	}
+
+	// 7b. FM350 TTL/Hop Limit rewrite bypass coordination notice
+	if (st.fm350_ttl_bypass_live && cfg.fastpath == 'flow_offloading') {
+		let dev_hint = st.fm350_ttl_dev ? ('（网卡 ' + st.fm350_ttl_dev + '）') : '';
+		push(list, {
+			severity: 'info',
+			code: 'fm350_ttl_bypass',
+			title: '蜂窝网卡已为 FM350 TTL 改写自动旁路流分载' + dev_hint,
+			detail: '检测到 luci-app-zwrt-fm350 在 fw4 forward 链插入了 TTL 旁路规则，以确保蜂窝出口数据包固定 TTL/Hop Limit 不被流分载绕过；局域网及其他 WAN 口流分载不受影响。',
 			recommended_preset: null
 		});
 	}

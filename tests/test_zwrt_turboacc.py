@@ -172,6 +172,12 @@ for (let position in [ 'ruleset-pre', 'ruleset-post' ]) {}
         write_lf(root / "proc/meminfo", "MemTotal:         501248 kB\n")
         write_lf(root / "proc/sys/net/netfilter/nf_conntrack_count", "120\n")
         write_lf(root / "proc/sys/net/netfilter/nf_conntrack_max", "65536\n")
+        write_lf(
+            root / "proc/net/nf_conntrack",
+            "ipv4 2 tcp 6 300 ESTABLISHED src=192.168.1.2 dst=1.1.1.1 [OFFLOAD] use=2\n"
+            "ipv4 2 tcp 6 300 ESTABLISHED src=192.168.1.3 dst=8.8.8.8 [HW_OFFLOAD] use=2\n"
+            "ipv4 2 udp 17 120 src=192.168.1.4 dst=223.5.5.5 use=1\n",
+        )
         write_lf(root / "sys/module/mt7915e/parameters/wed_enable", "N\n")
         write_lf(root / "etc/modules.d/mt7915e", "mt7915e wed_enable=N\n")
         write_lf(root / "etc/init.d/packet_steering", "#!/bin/sh\n")
@@ -198,6 +204,7 @@ table inet fw4 {
         )
         write_lf(
             root / "tmp/zwrt-ta-mock-forward",
+            'ct state established,related oifname "eth2" accept comment "!zwrt-fm350: ttl-bypass-offload"\n'
             'ct state established,related meta mark != 0 accept comment "!zwrt-ta: Bypass offload for meta-marked proxy flows"\n'
             'meta l4proto { tcp, udp } flow offload @ft\n',
         )
@@ -247,6 +254,8 @@ assert(index(sum.status.fullcone_zones, 'wan') >= 0);
 assert(sum.status.proxy_bypass_live == true);
 assert(sum.status.mtk_ppe.available == true && sum.status.mtk_ppe.bound == 2 && sum.status.mtk_ppe.total == 3);
 assert(sum.status.conntrack.count == 120 && sum.status.conntrack.max == 65536);
+assert(sum.status.conntrack.offload_available == true && sum.status.conntrack.offload_count == 2 && sum.status.conntrack.hw_offload_count == 1 && sum.status.conntrack.offload_pct == 67);
+assert(sum.status.fm350_ttl_bypass_live == true && sum.status.fm350_ttl_dev == 'eth2');
 assert(sum.status.sysctl_persisted == true);
 assert(index(read_raw('/etc/sysctl.d/90-zwrt-turboacc.conf'), 'net.ipv4.tcp_congestion_control=bbr') >= 0);
 
