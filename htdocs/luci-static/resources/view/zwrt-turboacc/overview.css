@@ -924,3 +924,124 @@ html[data-density="compact"] .zta-flow-wrap { padding: 8px 10px; }
 		animation: none !important;
 	}
 }
+
+/* v1.5.0: @ft Active Channel Strip, Offload Sparkline & Collapsible Advanced Kernel Tuning */
+.zta-kpi-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+}
+
+.zta-sparkline {
+	width: 72px;
+	height: 18px;
+	flex-shrink: 0;
+	overflow: visible;
+}
+
+.zta-spark-line {
+	fill: none;
+	stroke: var(--zt-ok);
+	stroke-width: 1.6;
+	stroke-linecap: round;
+	stroke-linejoin: round;
+}
+
+.zta-spark-area {
+	fill: color-mix(in srgb, var(--zt-ok) 18%, transparent);
+}
+
+.zta-ft-strip {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 6px;
+	padding: 8px 12px;
+	border-radius: 10px;
+	background: var(--zt-sub);
+	border: 1px solid var(--zt-line);
+}
+
+.zta-ft-strip-lbl {
+	font-size: 11px;
+	font-weight: 700;
+	letter-spacing: 0.04em;
+	color: var(--zt-muted);
+	margin-right: 2px;
+}
+
+.zta-ft-tag {
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	padding: 2px 8px;
+	border-radius: 999px;
+	font-size: 11.5px;
+	font-weight: 600;
+	font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+	background: var(--zt-card);
+	border: 1px solid var(--zt-line);
+	color: var(--zt-fg);
+}
+
+.zta-ft-dot {
+	width: 6px;
+	height: 6px;
+	border-radius: 50%;
+	background: var(--zt-ok);
+	flex-shrink: 0;
+}
+
+.zta-ft-tag.is-bypass {
+	color: var(--zt-info);
+	border-color: color-mix(in srgb, var(--zt-info) 38%, transparent);
+	background: color-mix(in srgb, var(--zt-info) 10%, var(--zt-card));
+}
+
+.zta-ft-tag.is-err {
+	color: var(--zt-err);
+	border-color: color-mix(in srgb, var(--zt-err) 45%, transparent);
+	background: color-mix(in srgb, var(--zt-err) 12%, var(--zt-card));
+	cursor: pointer;
+}
+
+.zta-adv-fold {
+	margin-top: 10px;
+	padding-top: 10px;
+	border-top: 1px dashed var(--zt-line);
+}
+
+.zta-adv-fold > summary {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	flex-wrap: wrap;
+	cursor: pointer;
+	list-style: none;
+	font-size: 13px;
+	font-weight: 650;
+	color: var(--zt-fg);
+	padding: 6px 8px;
+	border-radius: 8px;
+	background: var(--zt-sub);
+	border: 1px solid var(--zt-line);
+	user-select: none;
+	transition: border-color 0.15s ease, color 0.15s ease;
+}
+
+.zta-adv-fold > summary::-webkit-details-marker {
+	display: none;
+}
+
+.zta-adv-fold > summary:hover {
+	border-color: var(--zt-brand);
+	color: var(--zt-brand);
+}
+
+.zta-adv-fold-hint {
+	font-size: 11.5px;
+	font-weight: 500;
+	color: var(--zt-muted);
+}

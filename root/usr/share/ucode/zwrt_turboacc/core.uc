@@ -10,7 +10,7 @@
 import * as fs from 'fs';
 import * as uci from 'uci';
 
-export const VERSION = '1.4.0';
+export const VERSION = '1.5.0';
 const CONFIG = 'turboacc';
 const SECTION = 'config';
 const FWCONFIG = 'firewall';
@@ -579,6 +579,19 @@ export function inspect_nftables() {
 	let bypass_idx = index(fwd_raw || '', '!zwrt-ta:');
 	let offload_idx = index(fwd_raw || '', 'flow offload @ft');
 	let proxy_bypass_live = (bypass_idx >= 0) && (offload_idx < 0 || bypass_idx < offload_idx);
+	let proxy_bypass_packets = 0;
+	let proxy_bypass_bytes = 0;
+	if (bypass_idx >= 0) {
+		for (let line in split(fwd_raw || '', '\n')) {
+			if (index(line, '!zwrt-ta:') < 0)
+				continue;
+			let cm = match(line, /counter\s+packets\s+([0-9]+)\s+bytes\s+([0-9]+)/);
+			if (cm) {
+				proxy_bypass_packets += int(cm[1]);
+				proxy_bypass_bytes += int(cm[2]);
+			}
+		}
+	}
 
 	// Detect FM350 TTL/Hop Limit rewrite bypass rule in fw4 forward chain (zero extra forks)
 	let fm350_ttl_idx = index(fwd_raw || '', '!zwrt-fm350: ttl-bypass-offload');
@@ -605,6 +618,8 @@ export function inspect_nftables() {
 		fullcone6_live: fc_ipv6,
 		fullcone_zones: fc_zones,
 		proxy_bypass_live: proxy_bypass_live,
+		proxy_bypass_packets: proxy_bypass_packets,
+		proxy_bypass_bytes: proxy_bypass_bytes,
 		fm350_ttl_bypass_live: fm350_ttl_bypass_live,
 		fm350_ttl_dev: fm350_ttl_dev
 	};
@@ -1298,8 +1313,8 @@ function sync_proxy_bypass_include(enable_proxy_bypass, bypass_targets_raw) {
 
 	let lines = [ '# Managed by ZWRT TurboACC — skip flowtable offload for proxy marks & custom targets' ];
 	if (enable_proxy_bypass) {
-		push(lines, 'insert rule inet fw4 forward ct state established,related ct mark != 0 accept comment "!zwrt-ta: Bypass offload for ct-marked proxy flows"');
-		push(lines, 'insert rule inet fw4 forward ct state established,related meta mark != 0 accept comment "!zwrt-ta: Bypass offload for meta-marked proxy flows"');
+		push(lines, 'insert rule inet fw4 forward ct state established,related ct mark != 0 counter accept comment "!zwrt-ta: Bypass offload for ct-marked proxy flows"');
+		push(lines, 'insert rule inet fw4 forward ct state established,related meta mark != 0 counter accept comment "!zwrt-ta: Bypass offload for meta-marked proxy flows"');
 	}
 	for (let r in custom_rules)
 		push(lines, r);
@@ -1582,6 +1597,43 @@ export function detect_uci_drift(c, cfg, caps, features) {
 	return drifts;
 }
 
+function detect_sysctl_overrides() {
+	let overrides = [];
+	let dir = sp('/etc/sysctl.d');
+	let entries = fs.lsdir(dir);
+	if (!entries)
+		return overrides;
+	let watched = {
+		'net.ipv4.tcp_congestion_control': true,
+		'net.core.default_qdisc': true,
+		'net.netfilter.nf_conntrack_max': true,
+		'net.core.rmem_max': true,
+		'net.core.wmem_max': true
+	};
+	for (let name in sort(entries)) {
+		if (!match(name, /\.conf$/) || name <= '90-zwrt-turboacc.conf')
+			continue;
+		let raw = read_raw('/etc/sysctl.d/' + name);
+		if (!raw)
+			continue;
+		let keys = [];
+		let seen = {};
+		for (let line in split(raw, '\n')) {
+			let s = trim(line);
+			if (!s || substr(s, 0, 1) == '#' || substr(s, 0, 1) == ';')
+				continue;
+			let m = match(s, /^([A-Za-z0-9_.-]+)\s*=/);
+			if (m && watched[m[1]] && !seen[m[1]]) {
+				seen[m[1]] = true;
+				push(keys, m[1]);
+			}
+		}
+		if (length(keys) > 0)
+			push(overrides, { file: '/etc/sysctl.d/' + name, name: name, keys: keys });
+	}
+	return overrides;
+}
+
 export function status(nft_override) {
 	let c = uci.cursor();
 	let nft_info = nft_override || inspect_nftables();
@@ -1593,6 +1645,7 @@ export function status(nft_override) {
 	let irq = read_irqbalance(c);
 	let dev_info = classify_flowtable_devices(nft_info.flowtable_devices);
 	let missing_devs = nft_info.flowtable_present ? detect_missing_flowtable_devices(nft_info.flowtable_devices) : [];
+	let sysctl_overrides = detect_sysctl_overrides();
 
 	let result = {
 		engine: null,
@@ -1607,12 +1660,15 @@ export function status(nft_override) {
 		fullcone6: nft_info.fullcone6_live,
 		fullcone_zones: nft_info.fullcone_zones,
 		proxy_bypass_live: nft_info.proxy_bypass_live,
+		proxy_bypass_packets: nft_info.proxy_bypass_packets || 0,
+		proxy_bypass_bytes: nft_info.proxy_bypass_bytes || 0,
 		proxy_bypass_file: has_path(PROXY_BYPASS_NFT),
 		fm350_ttl_bypass_live: nft_info.fm350_ttl_bypass_live,
 		fm350_ttl_dev: nft_info.fm350_ttl_dev,
 		cca: read_text('/proc/sys/net/ipv4/tcp_congestion_control'),
 		qdisc: read_text('/proc/sys/net/core/default_qdisc'),
 		sysctl_persisted: has_path(SYSCTL_CONF),
+		sysctl_overrides: sysctl_overrides,
 		running: has_path('/var/run/fw4.state'),
 		nss_tier: nss_tier(),
 		wed_kernel: wed ? wed.kernel_enabled : false,
@@ -1736,7 +1792,7 @@ export function build_conflicts(features, st, cfg, env, drifts) {
 		});
 	}
 
-	// 3. SQM QoS vs Offloading
+	// 3. SQM QoS / CAKE vs Offloading
 	if (env.sqm_active && cfg.fastpath != 'disabled') {
 		push(list, {
 			severity: 'warn',
@@ -1744,6 +1800,28 @@ export function build_conflicts(features, st, cfg, env, drifts) {
 			title: '检测到 SQM QoS 流量整形处于启用状态',
 			detail: '流分载会绕过 Linux 队列整形（CAKE / fq_codel）导致 SQM 限速失效。若以低延迟抗缓冲膨胀优先，建议切换「纯净排障 / SQM 友好」预设。',
 			recommended_preset: 'clean_bbr'
+		});
+	} else if (st.qdisc == 'cake' && cfg.fastpath != 'disabled') {
+		push(list, {
+			severity: 'info',
+			code: 'cake_offload_notice',
+			title: '默认队列为 CAKE，已分载流量将绕过 tc 整形队列',
+			detail: '流分载旨在追求极低 CPU 占用的线速转发，命中分载的流不会经过 CAKE；若遇到下载拉满时延迟飙升，建议切回 fq_codel 或改用「纯净排障 / SQM 友好」预设。',
+			recommended_preset: null
+		});
+	}
+
+	// 3b. /etc/sysctl.d/ higher-priority override conflict check
+	if (length(st.sysctl_overrides || []) > 0) {
+		let ov_parts = [];
+		for (let o in st.sysctl_overrides)
+			push(ov_parts, o.name + '（覆盖 ' + join(', ', o.keys) + '）');
+		push(list, {
+			severity: 'warn',
+			code: 'sysctl_override',
+			title: '检测到更高优先级的 sysctl.d 配置可能覆盖 TurboACC 调优',
+			detail: '以下文件编号大于 90-zwrt-turboacc.conf，重启后可能覆盖 BBR/队列/缓冲区参数：' + join('；', ov_parts) + '。建议将其重命名为 80-*.conf 以下。',
+			recommended_preset: null
 		});
 	}
 

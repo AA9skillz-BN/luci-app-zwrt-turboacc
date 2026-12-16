@@ -79,7 +79,7 @@ function injectCss() {
 	document.head.appendChild(E('link', {
 		'rel': 'stylesheet',
 		'data-zwrt-turboacc-css': '1',
-		'href': L.resource('view/zwrt-turboacc/overview.css') + '?v=1.4.0'
+		'href': L.resource('view/zwrt-turboacc/overview.css') + '?v=1.5.0'
 	}));
 }
 
@@ -121,6 +121,30 @@ function psLabel(mode) {
 	if (mode === '1')
 		return '已启用 (RPS)';
 	return '未启用';
+}
+
+function fmtCompactNum(n) {
+	var v = Number(n || 0);
+	if (v >= 1000000) return (v / 1000000).toFixed(1) + 'M';
+	if (v >= 1000) return (v / 1000).toFixed(1) + 'K';
+	return String(Math.round(v));
+}
+
+function devRoleTag(name, driver) {
+	var n = String(name || '');
+	var d = String(driver || '').toLowerCase();
+	if (/rndis|cdc_|qmi|mbim|wwan/.test(d) || /^wwan|^usb/.test(n)) return '5G/USB';
+	if (/^phy|^wlan|^ap|^ra/.test(n) || /mt79|ath|iwl/.test(d)) return 'Wi-Fi';
+	return '以太网';
+}
+
+function buildSparklineSvg() {
+	var svg = svgEl('svg', { 'class': 'zta-sparkline', 'viewBox': '0 0 120 24', 'preserveAspectRatio': 'none', 'aria-hidden': 'true' });
+	var area = svgEl('polygon', { 'class': 'zta-spark-area', 'points': '' });
+	var line = svgEl('polyline', { 'class': 'zta-spark-line', 'points': '' });
+	svg.appendChild(area);
+	svg.appendChild(line);
+	return { svg: svg, area: area, line: line };
 }
 
 function buildBoltSvg() {
@@ -363,6 +387,8 @@ return view.extend({
 		var kpiEngineVal = E('div', { 'class': 'zta-kpi-v' }, '—');
 		var kpiEngineSub = E('div', { 'class': 'zta-kpi-sub' }, '—');
 		var kpiEngineBar = E('div', { 'class': 'zta-kpi-mini-fill is-ok', 'style': 'width:0%;' });
+		var offloadHistory = [];
+		var offloadSpark = buildSparklineSvg();
 		var kpiNatVal = E('div', { 'class': 'zta-kpi-v' }, '—');
 		var kpiNatSub = E('div', { 'class': 'zta-kpi-sub' }, '—');
 		var kpiCcaVal = E('div', { 'class': 'zta-kpi-v' }, '—');
@@ -373,6 +399,7 @@ return view.extend({
 
 		var flowViz = buildPacketFlowSvg();
 		var flowWrap = E('div', { 'class': 'zta-flow-wrap' }, [ flowViz.svg ]);
+		var ftStrip = E('div', { 'class': 'zta-ft-strip', 'style': 'display:none;' });
 
 		function pulseHeroOrb() {
 			heroOrb.classList.remove('is-flash');
@@ -389,9 +416,13 @@ return view.extend({
 				heroPills
 			]),
 			flowWrap,
+			ftStrip,
 			E('div', { 'class': 'zta-kpi-grid' }, [
 				E('div', { 'class': 'zta-kpi' }, [
-					E('div', { 'class': 'zta-kpi-k' }, '转发流分载实态'),
+					E('div', { 'class': 'zta-kpi-head' }, [
+						E('div', { 'class': 'zta-kpi-k' }, '转发流分载实态'),
+						offloadSpark.svg
+					]),
 					kpiEngineVal,
 					kpiEngineSub,
 					E('div', { 'class': 'zta-kpi-mini-track' }, [ kpiEngineBar ])
@@ -672,6 +703,21 @@ return view.extend({
 			E('div', { 'class': 'zta-form-ctrl' }, [ selFlows ])
 		]);
 
+		var advKernelDetails = E('details', { 'class': 'zta-adv-fold' }, [
+			E('summary', {}, [
+				E('span', {}, '进阶内核与多核调优'),
+				E('span', { 'class': 'zta-adv-fold-hint' }, 'Conntrack · Sysctl · RPS/RFS · bridger · irqbalance')
+			]),
+			E('div', { 'class': 'zta-form-list', 'style': 'margin-top:8px;' }, [
+				rowCtMax,
+				rowSysctlProfile,
+				rowPs,
+				rowFlows,
+				rowBridger,
+				rowIrqbalance
+			])
+		]);
+
 		var rightCard = E('div', { 'class': 'zta-card' }, [
 			E('div', { 'class': 'zta-sec-head' }, [
 				E('h3', { 'class': 'zta-sec-title' }, 'NAT、TCP 与多核优化')
@@ -680,14 +726,9 @@ return view.extend({
 				rowFullcone,
 				rowFullcone6,
 				rowCca,
-				rowQdisc,
-				rowCtMax,
-				rowSysctlProfile,
-				rowPs,
-				rowFlows,
-				rowBridger,
-				rowIrqbalance
-			])
+				rowQdisc
+			]),
+			advKernelDetails
 		]);
 
 		// Save Bar (sticky when dirty)
@@ -846,6 +887,10 @@ return view.extend({
 		// =====================================================================
 		function switchTab(id) {
 			activeTab = id;
+			try {
+				if (window.history && window.history.replaceState)
+					window.history.replaceState(null, '', '#' + id);
+			} catch (e) {}
 			Object.keys(tabBtns).forEach(function(k) {
 				tabBtns[k].classList.toggle('is-active', k === id);
 			});
@@ -1129,12 +1174,63 @@ return view.extend({
 				? ('连接数 ' + ct.count + ' / ' + ct.max + (st.steering_flows > 0 ? (' · RFS ' + st.steering_flows) : ''))
 				: (st.steering_flows > 0 ? ('RFS 流深度 ' + st.steering_flows) : '多核软中断引导');
 
-			// KPI 3px Mini-Bars
+			// KPI 3px Mini-Bars + 20-sample Offload Hit-Rate Sparkline
 			var kpiOffPct = (ct.offload_available && ct.offload_total > 0 && ct.offload_pct != null)
 				? Math.max(ct.offload_pct > 0 ? 5 : 0, Math.min(100, ct.offload_pct))
 				: (engActive ? 100 : 0);
 			kpiEngineBar.style.width = kpiOffPct + '%';
 			kpiEngineBar.className = 'zta-kpi-mini-fill ' + (st.hw ? 'is-brand' : (engActive ? 'is-ok' : ''));
+
+			if (ct.offload_available && ct.offload_pct != null) {
+				offloadHistory.push(Math.max(0, Math.min(100, ct.offload_pct)));
+				if (offloadHistory.length > 20) offloadHistory.shift();
+				if (offloadHistory.length >= 2) {
+					var pts = [];
+					var denom = offloadHistory.length - 1;
+					for (var si = 0; si < offloadHistory.length; si++) {
+						var sx = (si * 120 / denom).toFixed(1);
+						var sy = (22 - (offloadHistory[si] * 19 / 100)).toFixed(1);
+						pts.push(sx + ',' + sy);
+					}
+					offloadSpark.line.setAttribute('points', pts.join(' '));
+					offloadSpark.area.setAttribute('points', '0,24 ' + pts.join(' ') + ' 120,24');
+				}
+			}
+
+			// @ft Active Channel Strip under Live Packet Flow SVG
+			var stripDevs = (Array.isArray(st.flowtable_device_details) && st.flowtable_device_details.length)
+				? st.flowtable_device_details
+				: (st.flowtable_devices || []).map(function(d) { return { name: d, driver: null }; });
+			var stripMissing = Array.isArray(st.flowtable_missing_devices) ? st.flowtable_missing_devices : [];
+			ftStrip.innerHTML = '';
+			if (stripDevs.length > 0 || stripMissing.length > 0 || st.proxy_bypass_live) {
+				ftStrip.style.display = 'flex';
+				ftStrip.appendChild(E('span', { 'class': 'zta-ft-strip-lbl' }, '@ft 通道'));
+				stripDevs.forEach(function(d) {
+					var role = devRoleTag(d.name, d.driver);
+					ftStrip.appendChild(E('span', { 'class': 'zta-ft-tag is-ok', 'title': d.driver ? ('驱动: ' + d.driver) : d.name }, [
+						E('span', { 'class': 'zta-ft-dot' }),
+						d.name + ' · ' + role
+					]));
+				});
+				stripMissing.forEach(function(md) {
+					var mChip = E('button', {
+						'type': 'button',
+						'class': 'zta-ft-tag is-err',
+						'title': '点击一键重绑 fw4 流表'
+					}, '缺失 ' + md + ' · 点击重绑');
+					mChip.addEventListener('click', function() { btnReload.click(); });
+					ftStrip.appendChild(mChip);
+				});
+				if (st.proxy_bypass_live) {
+					var bpTxt = st.proxy_bypass_packets > 0
+						? ('代理旁路已保护 ' + fmtCompactNum(st.proxy_bypass_packets) + ' 包')
+						: '代理旁路就绪';
+					ftStrip.appendChild(E('span', { 'class': 'zta-ft-tag is-bypass' }, bpTxt));
+				}
+			} else {
+				ftStrip.style.display = 'none';
+			}
 
 			var kpiCtPct = (ct.pct != null) ? Math.max(2, Math.min(100, ct.pct)) : 0;
 			kpiCtBar.style.width = kpiCtPct + '%';
@@ -1176,7 +1272,8 @@ return view.extend({
 					' · 注意：开启 WED 会绕过部分 Wi-Fi AQL 队列调度，多终端延迟优先可保持关闭';
 			}
 			proxyBypassDescEl.textContent = st.proxy_bypass_live
-				? '状态：已在 inet fw4 forward 链生效（位于 flow offload @ft 之前），自动跳过带 meta/ct mark 的代理流'
+				? ('状态：已在 inet fw4 forward 链生效（位于 flow offload @ft 之前），自动跳过带 meta/ct mark 的代理流' +
+					(st.proxy_bypass_packets > 0 ? (' · 已保护 ' + fmtCompactNum(st.proxy_bypass_packets) + ' 个代理包') : ''))
 				: '开启后在 fw4 forward 链流分载前自动跳过带 meta/ct mark 的透明代理或策略路由连接';
 			if (ct.mem_mib || ct.recommended_max) {
 				ctMaxDescEl.textContent = (ct.mem_mib ? ('本机内存 ' + ct.mem_mib + ' MiB · ') : '') +
@@ -1359,6 +1456,11 @@ return view.extend({
 		}, 5);
 
 		applySummary(summary);
+		var initHash = (typeof window !== 'undefined' && window.location && window.location.hash)
+			? window.location.hash.replace(/^#/, '')
+			: '';
+		if (initHash === 'diag')
+			switchTab('diag');
 		if (fromCache) {
 			/* SWR 缓存首帧秒出后，异步校准最新内核加速状态 */
 			callSummary().then(function(latest) {
