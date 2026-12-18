@@ -1327,6 +1327,20 @@ function sync_proxy_bypass_include(enable_proxy_bypass, bypass_targets_raw) {
 	return true;
 }
 
+function reheal_proxy_forward_rules() {
+	// fw4 restart 会清空由透明代理动态插入的 forward 放行规则；若 Open-Box 正在运行且放行规则丢失，自动平滑恢复
+	if (!has_path('/etc/init.d/openbox') || !has_path('/sys/class/net/openbox-tun'))
+		return false;
+	let nft = find_bin('nft');
+	if (!nft)
+		return false;
+	let fwd = run_cmd(nft + ' list chain inet fw4 forward 2>/dev/null') || '';
+	if (index(fwd, 'openbox-tun') >= 0)
+		return false;
+	system('/etc/init.d/openbox restart >/dev/null 2>&1');
+	return true;
+}
+
 function commit_firewall(desired, force_reload, need_restart) {
 	let c = uci.cursor();
 	let changed = false;
@@ -1353,6 +1367,7 @@ function commit_firewall(desired, force_reload, need_restart) {
 			system('/etc/init.d/firewall restart >/dev/null 2>&1');
 		else
 			system('/etc/init.d/firewall reload >/dev/null 2>&1');
+		reheal_proxy_forward_rules();
 	}
 
 	return changed;
@@ -2129,6 +2144,8 @@ export function validate_and_apply_config(patch) {
 			if (ps_changed) {
 				c.commit(NETCONFIG);
 				system('/etc/init.d/packet_steering reload >/dev/null 2>&1');
+				if (has_path('/usr/sbin/ap3000m-net-tune'))
+					system('/usr/sbin/ap3000m-net-tune apply >/dev/null 2>&1');
 			}
 		}
 	}
@@ -2180,7 +2197,7 @@ export function apply_preset_by_id(id) {
 			tcpcca: best_cca,
 			default_qdisc: best_qdisc,
 			packet_steering: best_ps,
-			steering_flows: f.packet_steering_all_cpus ? 128 : 0
+			steering_flows: f.packet_steering_all_cpus ? 256 : 0
 		};
 	} else if (id == 'gaming_nat1') {
 		patch = {

@@ -43,6 +43,11 @@ class PackageContractTests(unittest.TestCase):
         for m in ("apply_config", "apply_preset", "reload_rules", "reset_defaults", "sync_from_firewall"):
             self.assertIn(m, entry["write"]["ubus"]["luci.zwrt_turboacc"])
         self.assertIn("getStatus", entry["read"]["ubus"]["luci.turboacc"])
+        # Guard against ucode regex NUL syntax error on newer ImmortalWrt ucode
+        for uc_path in (REPO / "root").rglob("*.uc"):
+            uc_text = uc_path.read_text(encoding="utf-8")
+            self.assertNotIn("/\\x00/", uc_text, f"Disallowed NUL regex in {uc_path}")
+            self.assertNotIn("/\\x00/g", uc_text, f"Disallowed NUL regex in {uc_path}")
 
         mk = (REPO / "Makefile").read_text(encoding="utf-8")
         for needle in (
