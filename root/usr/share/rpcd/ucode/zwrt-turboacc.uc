@@ -21,6 +21,17 @@ return {
 				return core.status();
 			}
 		},
+		bufferbloat_test: {
+			args: { host: '' },
+			call: function(req) {
+				return core.run_bufferbloat_test(req.args.host ?? '');
+			}
+		},
+		tune_conntrack: {
+			call: function() {
+				return core.apply_high_conn_tuning();
+			}
+		},
 		apply_config: {
 			args: { config: {} },
 			call: function(req) {

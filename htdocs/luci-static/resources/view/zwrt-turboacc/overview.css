@@ -1045,3 +1045,84 @@ html[data-density="compact"] .zta-flow-wrap { padding: 8px 10px; }
 	font-weight: 500;
 	color: var(--zt-muted);
 }
+
+/* v1.7.0: Bufferbloat Self-Test Grade & Idle-vs-Loaded Comparison */
+.zta-bb-grid {
+	display: flex;
+	align-items: center;
+	gap: 16px;
+	flex-wrap: wrap;
+	padding: 10px 12px;
+	border-radius: 12px;
+	background: var(--zt-sub);
+	border: 1px solid var(--zt-line);
+}
+.zta-bb-grade {
+	width: 58px;
+	height: 58px;
+	border-radius: 14px;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	font-size: 24px;
+	font-weight: 800;
+	flex-shrink: 0;
+	border: 1.5px solid var(--zt-line);
+	background: var(--zt-card);
+	font-variant-numeric: tabular-nums;
+}
+.zta-bb-grade.is-ok { color: var(--zt-ok); border-color: color-mix(in srgb, var(--zt-ok) 45%, transparent); background: color-mix(in srgb, var(--zt-ok) 12%, var(--zt-card)); }
+.zta-bb-grade.is-info { color: var(--zt-info); border-color: color-mix(in srgb, var(--zt-info) 45%, transparent); background: color-mix(in srgb, var(--zt-info) 12%, var(--zt-card)); }
+.zta-bb-grade.is-warn { color: var(--zt-warn); border-color: color-mix(in srgb, var(--zt-warn) 45%, transparent); background: color-mix(in srgb, var(--zt-warn) 12%, var(--zt-card)); }
+.zta-bb-grade.is-err { color: var(--zt-err); border-color: color-mix(in srgb, var(--zt-err) 45%, transparent); background: color-mix(in srgb, var(--zt-err) 12%, var(--zt-card)); }
+.zta-bb-metrics {
+	flex: 1 1 260px;
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	min-width: 0;
+}
+.zta-bb-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	flex-wrap: wrap;
+}
+.zta-bb-bar-row {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	font-size: 12px;
+}
+.zta-bb-bar-k {
+	width: 56px;
+	color: var(--zt-muted);
+	flex-shrink: 0;
+}
+.zta-bb-bar-track {
+	flex: 1;
+	height: 7px;
+	border-radius: 999px;
+	background: var(--zt-card);
+	border: 1px solid var(--zt-line);
+	overflow: hidden;
+}
+.zta-bb-bar-fill {
+	height: 100%;
+	border-radius: 999px;
+	background: var(--zt-brand);
+	transition: width 0.35s ease;
+}
+.zta-bb-bar-fill.is-ok { background: var(--zt-ok); }
+.zta-bb-bar-fill.is-info { background: var(--zt-info); }
+.zta-bb-bar-fill.is-warn { background: var(--zt-warn); }
+.zta-bb-bar-fill.is-err { background: var(--zt-err); }
+.zta-bb-bar-v {
+	width: 58px;
+	text-align: right;
+	font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+	font-weight: 650;
+	font-variant-numeric: tabular-nums;
+	flex-shrink: 0;
+}

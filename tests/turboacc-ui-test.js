@@ -225,6 +225,7 @@ const sandbox = {
 				const args = Array.prototype.slice.call(arguments);
 				rpcCalls.push({ method: desc.method, args: args });
 				if (desc.method === 'summary') return Promise.resolve(fixtureSummary);
+				if (desc.method === 'bufferbloat_test') return Promise.resolve({ ok: true, host: '223.5.5.5', idle_ms: 18.2, loaded_ms: 26.5, delta_ms: 8.3, grade: 'A', label: '优秀', advice: '顺滑' });
 				return Promise.resolve({ ok: true, summary: fixtureSummary });
 			};
 		}
@@ -269,6 +270,13 @@ assert.deepStrictEqual(Array.from(helpers.availableEngines({ offloading: true, e
 	await new Promise(function(r) { setTimeout(r, 20); });
 	const presetCall = rpcCalls.find(function(c) { return c.method === 'apply_preset'; });
 	assert(presetCall && presetCall.args[0] === 'proxy_compat', 'clicking advisory button must call apply_preset(proxy_compat)');
+
+	// Diagnostics tab includes Bufferbloat self-test button
+	const bbBtn = findAll(root, function(n) { return n.attrs && n.attrs['data-bb-run'] === '1'; })[0];
+	assert(bbBtn, 'bufferbloat self-test button must exist');
+	bbBtn.dispatch('click');
+	await new Promise(function(r) { setTimeout(r, 20); });
+	assert(rpcCalls.some(function(c) { return c.method === 'bufferbloat_test'; }), 'clicking bufferbloat button must invoke bufferbloat_test');
 
 	// Diagnostics tab includes link to ZWRT nftables flow chart
 	const flowLink = findAll(root, function(n) { return n.tagName === 'A' && n.textContent.indexOf('nftables 流向图') >= 0; })[0];

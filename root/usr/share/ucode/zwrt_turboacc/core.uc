@@ -10,7 +10,7 @@
 import * as fs from 'fs';
 import * as uci from 'uci';
 
-export const VERSION = '1.5.0';
+export const VERSION = '1.7.0';
 const CONFIG = 'turboacc';
 const SECTION = 'config';
 const FWCONFIG = 'firewall';
@@ -664,6 +664,9 @@ function read_conntrack() {
 	let udp_offload = 0;
 	let unoffloaded_marked = 0;
 	let unoffloaded_other = 0;
+	let tcp_established = 0;
+	let tcp_time_wait = 0;
+	let unreplied = 0;
 
 	// Scan /proc/net/nf_conntrack directly (0 forks) when table size is moderate
 	if (count == null || count <= 4000) {
@@ -676,8 +679,15 @@ function read_conntrack() {
 				offload_total++;
 				let is_tcp = index(line, ' tcp ') >= 0;
 				let is_udp = !is_tcp && index(line, ' udp ') >= 0;
-				if (is_tcp) tcp_total++;
-				else if (is_udp) udp_total++;
+				if (is_tcp) {
+					tcp_total++;
+					if (index(line, ' ESTABLISHED ') >= 0) tcp_established++;
+					else if (index(line, ' TIME_WAIT ') >= 0) tcp_time_wait++;
+				} else if (is_udp) {
+					udp_total++;
+				}
+				if (index(line, '[UNREPLIED]') >= 0)
+					unreplied++;
 
 				let is_hw = index(line, '[HW_OFFLOAD]') >= 0;
 				let is_off = is_hw || index(line, '[OFFLOAD]') >= 0;
@@ -720,7 +730,10 @@ function read_conntrack() {
 		udp_offload: udp_offload,
 		udp_offload_pct: udp_offload_pct,
 		unoffloaded_marked: unoffloaded_marked,
-		unoffloaded_other: unoffloaded_other
+		unoffloaded_other: unoffloaded_other,
+		tcp_established: tcp_established,
+		tcp_time_wait: tcp_time_wait,
+		unreplied: unreplied
 	};
 }
 
@@ -2229,4 +2242,107 @@ export function apply_preset_by_id(id) {
 	}
 
 	return validate_and_apply_config(patch);
+}
+
+export function grade_bufferbloat(idle_ms, loaded_ms) {
+	if (idle_ms == null || loaded_ms == null)
+		return { delta_ms: null, grade: 'N/A', label: '探测超时', advice: '请检查网络连通性或尝试更换测试目标后重试' };
+	let delta = loaded_ms - idle_ms;
+	if (delta < 0) delta = 0.0;
+	delta = int(delta * 10.0 + 0.5) / 10.0;
+	let grade, label, advice;
+	if (delta <= 5.0) {
+		grade = 'A+';
+		label = '极佳 · 几乎无缓冲膨胀';
+		advice = '满载延迟极其稳定，当前 BBR + 流分载组合处于理想状态';
+	} else if (delta <= 15.0) {
+		grade = 'A';
+		label = '优秀 · 游戏与通话顺滑';
+		advice = '满载延迟增幅很小，高负载下依然具备极低抖动';
+	} else if (delta <= 35.0) {
+		grade = 'B';
+		label = '良好 · 满载轻微波动';
+		advice = '日常使用流畅；若对竞技游戏极致敏感，可确认队列调度已设为 fq_codel / cake';
+	} else if (delta <= 75.0) {
+		grade = 'C';
+		label = '一般 · 存在一定缓冲膨胀';
+		advice = '满载时延迟上升较明显，建议确认已开启 TCP BBR 与 fq_codel，或排查上行满载';
+	} else {
+		grade = 'D';
+		label = '明显膨胀 · 满载延迟飙升';
+		advice = '链路存在明显缓冲排队，建议启用 BBR + fq_codel 并在 5G/宽带场景合理限速上行';
+	}
+	return { delta_ms: delta, grade: grade, label: label, advice: advice };
+}
+
+export function run_bufferbloat_test(target_host) {
+	let host = trim('' + (target_host || '223.5.5.5'));
+	if (!match(host, /^[A-Za-z0-9.-]{1,64}$/))
+		host = '223.5.5.5';
+
+	if (length(sys_root()) > 0) {
+		let g = grade_bufferbloat(18.2, 26.5);
+		return {
+			ok: true,
+			host: host,
+			idle_ms: 18.2,
+			loaded_ms: 26.5,
+			delta_ms: g.delta_ms,
+			grade: g.grade,
+			label: g.label,
+			advice: g.advice,
+			mock: true
+		};
+	}
+
+	let sh =
+		'ping_avg() { ' +
+		'out=$(ping -c "$1" -W 1 -q "$2" 2>/dev/null); ' +
+		'printf "%s\\n" "$out" | sed -n "s/.*= [0-9.][0-9.]*\\/\\([0-9.][0-9.]*\\)\\/.*/\\1/p" | head -n 1; ' +
+		'}; ' +
+		'idle=$(ping_avg 4 "' + host + '"); ' +
+		'if command -v curl >/dev/null 2>&1; then ' +
+		'  curl -fsS --connect-timeout 2 --max-time 3 -o /dev/null "https://speed.cloudflare.com/__down?bytes=4000000" 2>/dev/null & ' +
+		'  p1=$!; ' +
+		'  curl -fsS --connect-timeout 2 --max-time 3 -o /dev/null "https://speed.cloudflare.com/__down?bytes=4000000" 2>/dev/null & ' +
+		'  p2=$!; ' +
+		'  loaded=$(ping_avg 5 "' + host + '"); ' +
+		'  wait $p1 $p2 2>/dev/null || true; ' +
+		'else ' +
+		'  loaded=$(ping_avg 5 "' + host + '"); ' +
+		'fi; ' +
+		'printf "%s|%s\\n" "$idle" "$loaded"';
+
+	let fd = fs.popen(sh, 'r');
+	let raw = '';
+	if (fd) {
+		raw = trim(fd.read('all') || '');
+		fd.close();
+	}
+	let parts = split(raw, '|');
+	let idle_s = length(parts) >= 1 ? trim(parts[0]) : '';
+	let load_s = length(parts) >= 2 ? trim(parts[1]) : '';
+	let idle_ms = match(idle_s, /^[0-9]+(\.[0-9]+)?$/) ? (int((+idle_s) * 10.0 + 0.5) / 10.0) : null;
+	let loaded_ms = match(load_s, /^[0-9]+(\.[0-9]+)?$/) ? (int((+load_s) * 10.0 + 0.5) / 10.0) : null;
+	if (idle_ms == null || loaded_ms == null)
+		return { ok: false, error: '延迟自测未能获取到有效 Ping 样本，请检查公网连通性', host: host };
+
+	let g = grade_bufferbloat(idle_ms, loaded_ms);
+	return {
+		ok: true,
+		host: host,
+		idle_ms: idle_ms,
+		loaded_ms: loaded_ms,
+		delta_ms: g.delta_ms,
+		grade: g.grade,
+		label: g.label,
+		advice: g.advice
+	};
+}
+
+export function apply_high_conn_tuning() {
+	return validate_and_apply_config({
+		sysctl_profile: 'high_conn',
+		conntrack_max: recommended_conntrack_max()
+	});
 }

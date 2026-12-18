@@ -10,6 +10,8 @@ var callApplyPreset = rpc.declare({ object: 'luci.zwrt_turboacc', method: 'apply
 var callReloadRules = rpc.declare({ object: 'luci.zwrt_turboacc', method: 'reload_rules', expect: {} });
 var callResetDefaults = rpc.declare({ object: 'luci.zwrt_turboacc', method: 'reset_defaults', expect: {} });
 var callSyncFromFirewall = rpc.declare({ object: 'luci.zwrt_turboacc', method: 'sync_from_firewall', expect: {} });
+var callBufferbloatTest = rpc.declare({ object: 'luci.zwrt_turboacc', method: 'bufferbloat_test', params: [ 'host' ], expect: {} });
+var callTuneConntrack = rpc.declare({ object: 'luci.zwrt_turboacc', method: 'tune_conntrack', expect: {} });
 
 var SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -79,7 +81,7 @@ function injectCss() {
 	document.head.appendChild(E('link', {
 		'rel': 'stylesheet',
 		'data-zwrt-turboacc-css': '1',
-		'href': L.resource('view/zwrt-turboacc/overview.css') + '?v=1.5.0'
+		'href': L.resource('view/zwrt-turboacc/overview.css') + '?v=1.7.0'
 	}));
 }
 
@@ -791,6 +793,84 @@ return view.extend({
 		}, 'nftables 流向图 →');
 		var btnReload = E('button', { 'class': 'zta-btn zta-btn-primary', 'type': 'button' }, '重载防火墙与加速规则');
 		var btnReset = E('button', { 'class': 'zta-btn zta-btn-danger', 'type': 'button' }, '恢复出厂默认');
+		var btnTuneCt = E('button', { 'class': 'zta-btn zta-btn-sm', 'type': 'button', 'title': '一键应用高并发连接回收超时与推荐连接表上限' }, '⚡ 高并发回收调优');
+
+		btnTuneCt.addEventListener('click', function() {
+			if (busy)
+				return;
+			busy = true;
+			btnTuneCt.disabled = true;
+			showToast('正在应用高并发 Conntrack 回收调优…', 'warn');
+			callTuneConntrack().then(function(r) {
+				busy = false;
+				btnTuneCt.disabled = false;
+				if (!isRpcOk(r)) {
+					showToast((r && r.error) || '连接跟踪调优失败', 'err');
+					return;
+				}
+				if (r.summary)
+					applySummary(r.summary);
+				showToast('✓ 已应用高并发连接回收（ESTABLISHED 600s / 推荐表上限）', 'ok');
+			}).catch(function(e) {
+				busy = false;
+				btnTuneCt.disabled = false;
+				showToast('调优异常：' + e, 'err');
+			});
+		});
+
+		// Bufferbloat Idle vs Loaded RTT Self-Test Card
+		var btnBbRun = E('button', { 'class': 'zta-btn zta-btn-primary zta-btn-sm', 'type': 'button', 'data-bb-run': '1' }, '开始延迟膨胀自测 (~5s)');
+		var bbResultWrap = E('div', { 'class': 'zta-bb-res' }, [
+			E('div', { 'class': 'zta-sec-sub' }, '点击右侧按钮对比空载基准 RTT 与短时满载并发下的延迟增幅（A+ ~ D 评级），直观验证 BBR 与队列调度效果')
+		]);
+
+		btnBbRun.addEventListener('click', function() {
+			if (busy)
+				return;
+			btnBbRun.disabled = true;
+			btnBbRun.textContent = '自测中 (~5s)…';
+			bbResultWrap.innerHTML = '';
+			bbResultWrap.appendChild(E('div', { 'class': 'zta-sec-sub' }, '正在测量空载基准延迟并施加短时负载探测…'));
+			callBufferbloatTest('223.5.5.5').then(function(r) {
+				btnBbRun.disabled = false;
+				btnBbRun.textContent = '重新自测';
+				bbResultWrap.innerHTML = '';
+				if (!r || !r.ok) {
+					bbResultWrap.appendChild(E('div', { 'class': 'zta-sec-sub', 'style': 'color:var(--zt-err);' }, (r && r.error) || '缓冲膨胀自测失败'));
+					return;
+				}
+				var g = String(r.grade || 'N/A');
+				var gCls = (g === 'A+' || g === 'A') ? 'is-ok' : (g === 'B' ? 'is-info' : (g === 'C' ? 'is-warn' : 'is-err'));
+				var maxBar = Math.max(Number(r.loaded_ms || 1), Number(r.idle_ms || 1), 10);
+				var idlePct = Math.max(8, Math.min(100, Math.round((Number(r.idle_ms || 0) / maxBar) * 100)));
+				var loadPct = Math.max(8, Math.min(100, Math.round((Number(r.loaded_ms || 0) / maxBar) * 100)));
+				bbResultWrap.appendChild(E('div', { 'class': 'zta-bb-grid' }, [
+					E('div', { 'class': 'zta-bb-grade ' + gCls }, g),
+					E('div', { 'class': 'zta-bb-metrics' }, [
+						E('div', { 'class': 'zta-bb-head' }, [
+							E('strong', {}, r.label || g),
+							E('span', { 'class': 'zta-pill ' + gCls }, '延迟增幅 +' + Number(r.delta_ms || 0).toFixed(1) + ' ms')
+						]),
+						E('div', { 'class': 'zta-bb-bar-row' }, [
+							E('span', { 'class': 'zta-bb-bar-k' }, '空载基准'),
+							E('div', { 'class': 'zta-bb-bar-track' }, [ E('div', { 'class': 'zta-bb-bar-fill is-ok', 'style': 'width:' + idlePct + '%;' }) ]),
+							E('span', { 'class': 'zta-bb-bar-v' }, Number(r.idle_ms || 0).toFixed(1) + ' ms')
+						]),
+						E('div', { 'class': 'zta-bb-bar-row' }, [
+							E('span', { 'class': 'zta-bb-bar-k' }, '满载探测'),
+							E('div', { 'class': 'zta-bb-bar-track' }, [ E('div', { 'class': 'zta-bb-bar-fill ' + gCls, 'style': 'width:' + loadPct + '%;' }) ]),
+							E('span', { 'class': 'zta-bb-bar-v' }, Number(r.loaded_ms || 0).toFixed(1) + ' ms')
+						]),
+						E('div', { 'class': 'zta-sec-sub', 'style': 'margin-top:4px;' }, r.advice || '')
+					])
+				]));
+			}).catch(function(e) {
+				btnBbRun.disabled = false;
+				btnBbRun.textContent = '开始延迟膨胀自测 (~5s)';
+				bbResultWrap.innerHTML = '';
+				bbResultWrap.appendChild(E('div', { 'class': 'zta-sec-sub', 'style': 'color:var(--zt-err);' }, '自测请求异常：' + e));
+			});
+		});
 
 		btnReload.addEventListener('click', function() {
 			if (busy)
@@ -855,13 +935,20 @@ return view.extend({
 				E('div', { 'class': 'zta-card' }, [
 					E('div', { 'class': 'zta-sec-head' }, [
 						E('h3', { 'class': 'zta-sec-title' }, 'Conntrack 与系统硬件加速栈'),
-						ctCountText
+						E('div', { 'class': 'zta-actions' }, [ ctCountText, btnTuneCt ])
 					]),
-					E('div', { 'class': 'zta-sec-sub' }, '实时读取连接追踪负载、分载命中率、MTK PPE 硬件条目、bridger 与 irqbalance 状态'),
+					E('div', { 'class': 'zta-sec-sub' }, '实时读取连接追踪负载、TCP 状态分布、分载命中率、MTK PPE 硬件条目、bridger 与 irqbalance 状态'),
 					E('div', { 'class': 'zta-bar-track' }, [ ctBarFill ]),
 					offloadBox,
 					hwStackWall
 				])
+			]),
+			E('div', { 'class': 'zta-card' }, [
+				E('div', { 'class': 'zta-sec-head' }, [
+					E('h3', { 'class': 'zta-sec-title' }, 'Bufferbloat 缓冲膨胀自测'),
+					btnBbRun
+				]),
+				bbResultWrap
 			]),
 			E('div', { 'class': 'zta-card' }, [
 				E('div', { 'class': 'zta-sec-head' }, [
@@ -1367,6 +1454,18 @@ return view.extend({
 				if (ct.unoffloaded_marked > 0) {
 					offloadBreakdownWall.appendChild(E('span', { 'class': 'zta-chip is-warn' },
 						'标记旁路未分载 ' + ct.unoffloaded_marked));
+				}
+				if (ct.tcp_established > 0) {
+					offloadBreakdownWall.appendChild(E('span', { 'class': 'zta-chip' },
+						'ESTABLISHED ' + ct.tcp_established));
+				}
+				if (ct.tcp_time_wait > 0) {
+					offloadBreakdownWall.appendChild(E('span', { 'class': 'zta-chip' + (ct.tcp_time_wait >= 200 ? ' is-warn' : '') },
+						'TIME_WAIT ' + ct.tcp_time_wait));
+				}
+				if (ct.unreplied > 0) {
+					offloadBreakdownWall.appendChild(E('span', { 'class': 'zta-chip' },
+						'UNREPLIED ' + ct.unreplied));
 				}
 			} else {
 				offloadBox.style.display = 'none';

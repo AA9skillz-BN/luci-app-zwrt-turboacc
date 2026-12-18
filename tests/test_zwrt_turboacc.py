@@ -38,9 +38,9 @@ class PackageContractTests(unittest.TestCase):
 
         acl = json.loads((REPO / "root/usr/share/rpcd/acl.d/luci-app-zwrt-turboacc.json").read_text(encoding="utf-8"))
         entry = acl["luci-app-zwrt-turboacc"]
-        for m in ("summary", "getSystemFeatures", "getStatus"):
+        for m in ("summary", "getSystemFeatures", "getStatus", "bufferbloat_test"):
             self.assertIn(m, entry["read"]["ubus"]["luci.zwrt_turboacc"])
-        for m in ("apply_config", "apply_preset", "reload_rules", "reset_defaults", "sync_from_firewall"):
+        for m in ("apply_config", "apply_preset", "reload_rules", "reset_defaults", "sync_from_firewall", "tune_conntrack"):
             self.assertIn(m, entry["write"]["ubus"]["luci.zwrt_turboacc"])
         self.assertIn("getStatus", entry["read"]["ubus"]["luci.turboacc"])
         # Guard against ucode regex NUL syntax error on newer ImmortalWrt ucode
@@ -52,6 +52,7 @@ class PackageContractTests(unittest.TestCase):
         mk = (REPO / "Makefile").read_text(encoding="utf-8")
         for needle in (
             "PKG_NAME:=luci-app-zwrt-turboacc",
+            "PKG_VERSION:=1.7.0",
             "PKGARCH:=all",
             "CONFLICTS:=luci-app-turboacc",
             "+rpcd-mod-ucode",
@@ -372,6 +373,17 @@ assert(validate_and_apply_config({ bypass_targets: '999.1.1.1' }).ok == false);
 stop();
 assert(!has_path('/usr/share/nftables.d/ruleset-post/90-zwrt-turboacc-proxy-bypass.nft'));
 assert(!has_path('/etc/sysctl.d/90-zwrt-turboacc.conf'));
+
+// 10. v1.7.0: Bufferbloat grading tiers, mock probe & high-concurrency Conntrack tuning
+assert(grade_bufferbloat(15.0, 18.0).grade == 'A+');
+assert(grade_bufferbloat(15.0, 25.0).grade == 'A');
+assert(grade_bufferbloat(15.0, 42.0).grade == 'B');
+assert(grade_bufferbloat(15.0, 75.0).grade == 'C');
+assert(grade_bufferbloat(15.0, 120.0).grade == 'D');
+let bb = run_bufferbloat_test('223.5.5.5');
+assert(bb.ok == true && bb.grade == 'A' && bb.delta_ms == 8.3);
+let ct_tune = apply_high_conn_tuning();
+assert(ct_tune.ok == true && ct_tune.summary.config.sysctl_profile == 'high_conn');
 
 print('zwrt-turboacc core verified\n');
 ''')

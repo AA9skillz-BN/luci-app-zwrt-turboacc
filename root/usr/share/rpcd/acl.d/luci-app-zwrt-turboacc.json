@@ -6,7 +6,8 @@
 				"luci.zwrt_turboacc": [
 					"summary",
 					"getSystemFeatures",
-					"getStatus"
+					"getStatus",
+					"bufferbloat_test"
 				],
 				"luci.turboacc": [
 					"getSystemFeatures",
@@ -26,7 +27,8 @@
 					"apply_preset",
 					"reload_rules",
 					"reset_defaults",
-					"sync_from_firewall"
+					"sync_from_firewall",
+					"tune_conntrack"
 				]
 			},
 			"uci": [
