@@ -97,7 +97,7 @@ function sp(path) {
 
 function read_text(path) {
 	let value = fs.readfile(sp(path));
-	return value != null ? trim(replace(value, /\x00/g, '')) : null;
+	return value != null ? trim(replace(value, "\x00", '')) : null;
 }
 
 function read_raw(path) {
