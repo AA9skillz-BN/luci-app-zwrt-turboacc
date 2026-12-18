@@ -58,6 +58,17 @@ const SYSCTL_PROFILES = {
 		'net.ipv4.tcp_fastopen': '3',
 		'net.core.rmem_max': '8388608',
 		'net.core.wmem_max': '8388608'
+	},
+	high_conn: {
+		'net.netfilter.nf_conntrack_tcp_timeout_established': '600',
+		'net.netfilter.nf_conntrack_tcp_timeout_time_wait': '30',
+		'net.netfilter.nf_conntrack_tcp_timeout_close_wait': '30',
+		'net.netfilter.nf_conntrack_tcp_timeout_fin_wait': '30',
+		'net.netfilter.nf_conntrack_udp_timeout': '20',
+		'net.netfilter.nf_conntrack_udp_timeout_stream': '60',
+		'net.ipv4.tcp_fastopen': '3',
+		'net.core.rmem_max': '8388608',
+		'net.core.wmem_max': '8388608'
 	}
 };
 

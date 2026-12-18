@@ -384,6 +384,7 @@ let bb = run_bufferbloat_test('223.5.5.5');
 assert(bb.ok == true && bb.grade == 'A' && bb.delta_ms == 8.3);
 let ct_tune = apply_high_conn_tuning();
 assert(ct_tune.ok == true && ct_tune.summary.config.sysctl_profile == 'high_conn');
+assert(index(read_raw('/etc/sysctl.d/90-zwrt-turboacc.conf'), 'net.netfilter.nf_conntrack_tcp_timeout_time_wait=30') >= 0);
 
 print('zwrt-turboacc core verified\n');
 ''')

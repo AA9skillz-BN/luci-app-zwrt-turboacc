@@ -605,7 +605,8 @@ return view.extend({
 		var selSysctlProfile = E('select', { 'class': 'zta-select' }, [
 			E('option', { 'value': 'default' }, '系统默认 (不调优)'),
 			E('option', { 'value': 'balanced_5g' }, '5G 与代理均衡 (推荐)'),
-			E('option', { 'value': 'aggressive_proxy' }, '高并发激进回收 (8MB 缓冲)')
+			E('option', { 'value': 'aggressive_proxy' }, '高并发激进回收 (8MB 缓冲)'),
+			E('option', { 'value': 'high_conn' }, '高并发 Conntrack 快速 GC (TIME_WAIT 30s)')
 		]);
 		var swBridger = makeSwitch(false, function(v) { draft.bridger_enable = v; draft.preset = 'custom'; markDirty(); });
 		var swIrqbalance = makeSwitch(false, function(v) { draft.irqbalance_enable = v; draft.preset = 'custom'; markDirty(); });
