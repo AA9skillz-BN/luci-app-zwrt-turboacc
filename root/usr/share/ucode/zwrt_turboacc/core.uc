@@ -1327,15 +1327,18 @@ function sync_proxy_bypass_include(enable_proxy_bypass, bypass_targets_raw) {
 	return true;
 }
 
-function commit_firewall(desired, force_reload) {
+function commit_firewall(desired, force_reload, need_restart) {
 	let c = uci.cursor();
 	let changed = false;
+	let hw_changed = false;
 	if (c.get(FWCONFIG, FWDEFAULTS) == null)
 		return false;
 
 	for (let key in desired) {
 		let current = c.get(FWCONFIG, FWDEFAULTS, key);
 		if (current == null || '' + current != desired[key]) {
+			if (key == 'flow_offloading_hw')
+				hw_changed = true;
 			c.set(FWCONFIG, FWDEFAULTS, key, desired[key]);
 			changed = true;
 		}
@@ -1344,8 +1347,13 @@ function commit_firewall(desired, force_reload) {
 	if (changed)
 		c.commit(FWCONFIG);
 
-	if ((changed || force_reload) && has_path('/var/run/fw4.state'))
-		system('/etc/init.d/firewall reload >/dev/null 2>&1');
+	if ((changed || force_reload || need_restart) && has_path('/var/run/fw4.state')) {
+		// nftables flowtable 变更 flags offload（软/硬件切换）必须 fw4 restart 重建流表，仅 reload 无法清除旧 flags
+		if (hw_changed || need_restart)
+			system('/etc/init.d/firewall restart >/dev/null 2>&1');
+		else
+			system('/etc/init.d/firewall reload >/dev/null 2>&1');
+	}
 
 	return changed;
 }
@@ -1469,7 +1477,10 @@ export function apply(force_fw_reload) {
 	if (config_changed)
 		c.commit(CONFIG);
 
-	commit_firewall(desired, !!force_fw_reload || bypass_changed);
+	let nft_before = inspect_nftables();
+	let want_hw = (desired.flow_offloading_hw == '1');
+	let need_fw_restart = !!(nft_before && nft_before.flowtable_present && (nft_before.hw_offload_flag != want_hw));
+	commit_firewall(desired, !!force_fw_reload || bypass_changed, need_fw_restart);
 	apply_sysctl(desired.tcpcca ?? settings.tcpcca, settings.default_qdisc, settings.conntrack_max, settings.sysctl_profile);
 	invalidate_nft_cache();
 

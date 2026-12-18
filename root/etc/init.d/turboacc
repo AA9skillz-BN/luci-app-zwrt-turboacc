@@ -22,5 +22,5 @@ stop() {
 
 reload() {
 	[ -x "$ucode_bin" ] && [ -r "$runner" ] || return 0
-	"$ucode_bin" "$runner" apply
+	"$ucode_bin" "$runner" reload
 }
