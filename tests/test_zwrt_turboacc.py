@@ -308,7 +308,7 @@ assert(store.turboacc.config.default_qdisc == 'fq_codel');
 assert(has_path('/usr/share/nftables.d/ruleset-post/90-zwrt-turboacc-proxy-bypass.nft'));
 assert(index(read_raw('/etc/sysctl.d/90-zwrt-turboacc.conf'), 'net.core.default_qdisc=fq_codel') >= 0);
 assert(store.network['@globals[0]'].packet_steering == '2');
-assert(store.network['@globals[0]'].steering_flows == '128');
+assert(store.network['@globals[0]'].steering_flows == '256');
 assert(index(commands, '/etc/init.d/packet_steering reload >/dev/null 2>&1') >= 0);
 
 // 6. Dual-source UCI drift detection + sync_from_firewall()
