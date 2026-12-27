@@ -52,7 +52,7 @@ class PackageContractTests(unittest.TestCase):
         mk = (REPO / "Makefile").read_text(encoding="utf-8")
         for needle in (
             "PKG_NAME:=luci-app-zwrt-turboacc",
-            "PKG_VERSION:=1.7.0",
+            "PKG_VERSION:=1.8.0",
             "PKGARCH:=all",
             "CONFLICTS:=luci-app-turboacc",
             "+rpcd-mod-ucode",
@@ -84,7 +84,18 @@ class PackageContractTests(unittest.TestCase):
         core_text = (REPO / "root/usr/share/ucode/zwrt_turboacc/core.uc").read_text(encoding="utf-8")
         self.assertIn("invalidate_nft_cache", core_text)
         self.assertIn("===TA_FT===", core_text)
+        self.assertIn("VERSION = '1.8.0'", core_text)
+        self.assertIn("chain_pre_before_offload", core_text)
+        self.assertIn("export function reheal_proxy_forward_rules", core_text)
+        self.assertIn("ppe_count", core_text)
+        self.assertIn("dscp:", core_text)
+        self.assertNotIn("find_bin(", core_text, "undefined find_bin() causes runtime crash")
+        self.assertNotIn("run_cmd(", core_text, "undefined run_cmd() causes runtime crash")
         self.assertNotIn("(?:", core_text, "ucode uses POSIX ERE; PCRE non-capturing groups fail")
+
+        hp_text = (REPO / "root/etc/hotplug.d/iface/91-zwrt-turboacc-ft").read_text(encoding="utf-8")
+        self.assertIn("flock", hp_text)
+        self.assertIn("9>&-", hp_text)
 
         if NODE:
             syn = subprocess.run([NODE, "--check", str(js_path)], text=True, capture_output=True)
@@ -92,6 +103,62 @@ class PackageContractTests(unittest.TestCase):
             beh = subprocess.run([NODE, str(REPO / "tests/turboacc-ui-test.js"), str(js_path)], text=True, capture_output=True)
             self.assertEqual(beh.returncode, 0, beh.stdout + beh.stderr)
             self.assertIn("passed", beh.stdout)
+
+    def test_hotplug_ft_rebind_flock_and_debounce(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            mock_bin = td / "bin"
+            mock_bin.mkdir()
+            fw_log = td / "fw.log"
+            fw_cmd = td / "mock-fw"
+            write_lf(fw_cmd, f"#!/bin/sh\necho \"$*\" >> '{fw_log}'\n")
+            os.chmod(fw_cmd, 0o755)
+            fw_state = write_lf(td / "fw4.state", "1\n")
+
+            uci_bin = write_lf(
+                mock_bin / "uci",
+                "#!/bin/sh\n"
+                "case \"$*\" in\n"
+                "  *ft_auto_rebind*) echo 1 ;;\n"
+                "  *fastpath*) echo flow_offloading ;;\n"
+                "esac\n",
+            )
+            os.chmod(uci_bin, 0o755)
+            nft_bin = write_lf(
+                mock_bin / "nft",
+                "#!/bin/sh\n"
+                "echo 'flowtable ft { devices = { \"eth0\", \"eth1\" } }'\n",
+            )
+            os.chmod(nft_bin, 0o755)
+
+            base_env = os.environ.copy()
+            base_env["PATH"] = f"{mock_bin}:{base_env.get('PATH', '')}"
+            base_env["ZWRT_TA_FT_LOCK_DIR"] = str(td / "lock")
+            base_env["ZWRT_TA_FT_STAMP"] = str(td / "rebind.ts")
+            base_env["ZWRT_TA_FW_STATE"] = str(fw_state)
+            base_env["ZWRT_TA_FW_CMD"] = str(fw_cmd)
+            base_env["ZWRT_TA_FT_DELAY"] = "0"
+            hp = str(REPO / "root/etc/hotplug.d/iface/91-zwrt-turboacc-ft")
+
+            # Already bound device eth0 -> skips reload completely
+            r0 = subprocess.run(["sh", hp], env=dict(base_env, ACTION="ifup", INTERFACE="lan", DEVICE="eth0"), capture_output=True, text=True)
+            self.assertEqual(r0.returncode, 0, r0.stderr)
+            self.assertFalse(fw_log.exists(), "already-bound device must not trigger reload")
+
+            # Missing device phy0-ap0 -> triggers reload once (wait briefly for background child)
+            r1 = subprocess.run(["sh", hp], env=dict(base_env, ACTION="ifup", INTERFACE="wlan0", DEVICE="phy0-ap0"), capture_output=True, text=True)
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            # Immediate second trigger within 15s debounce -> suppressed
+            r2 = subprocess.run(["sh", hp], env=dict(base_env, ACTION="ifup", INTERFACE="wlan1", DEVICE="phy1-ap0"), capture_output=True, text=True)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            import time as _t
+            for _ in range(25):
+                if fw_log.exists() and fw_log.read_text(encoding="utf-8").strip():
+                    break
+                _t.sleep(0.05)
+            self.assertTrue(fw_log.exists(), "missing device must trigger firewall reload")
+            lines = [ln for ln in fw_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(lines, ["reload"], f"debounce must collapse duplicate triggers: {lines}")
 
 
 @unittest.skipUnless(UCODE, "ucode runtime required (installed by CI)")
@@ -431,6 +498,118 @@ print('legacy migration verified\n');
                 cmd += ["-o", "/dev/null", str(REPO / rel)]
                 res = subprocess.run(cmd, text=True, capture_output=True)
                 self.assertEqual(res.returncode, 0, f"{rel}: {res.stderr}")
+
+    def test_v180_reheal_bypass_formats_multippe_and_numbered_wed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = Path(tmp)
+            self.make_immortalwrt_sysroot(sys_root)
+            # Replace single mtk_ppe with dual ppe0 + ppe1
+            (sys_root / "sys/kernel/debug/mtk_ppe/entries").unlink()
+            write_lf(sys_root / "sys/kernel/debug/ppe0/entries", "0001 BND IPv4 5T\n0002 UNB IPv4 5T\n")
+            write_lf(sys_root / "sys/kernel/debug/ppe1/entries", "0003 BND IPv4 5T\n0004 BND IPv6 5T\n")
+            # Replace unnumbered mt7915e with numbered 50-mt7915e containing a sibling module
+            (sys_root / "etc/modules.d/mt7915e").unlink()
+            write_lf(sys_root / "etc/modules.d/50-mt7915e", "mt76\nmt7915e wed_enable=N\n")
+            # Add proxy init scripts + utun device for reheal tests
+            write_lf(sys_root / "etc/init.d/openbox", "#!/bin/sh\n")
+            write_lf(sys_root / "etc/init.d/openclash", "#!/bin/sh\n")
+            (sys_root / "sys/class/net/utun").mkdir(parents=True, exist_ok=True)
+            # Upstream fw4 ruleset.uc: flow offload @ft comes BEFORE chain-prepend
+            write_lf(
+                sys_root / "usr/share/firewall4/templates/ruleset.uc",
+                "chain forward {\n"
+                "  meta l4proto { tcp, udp } flow offload @ft;\n"
+                "  {% fw4.includes('chain-prepend', 'forward') %}\n"
+                "  ct state established,related accept\n"
+                "}\n",
+            )
+            store = {
+                "turboacc": {
+                    "config": {
+                        "initialized": "1",
+                        "fastpath": "flow_offloading",
+                        "fastpath_fo_hw": "1",
+                        "fastpath_mh_eth_hnat_wed": "1",
+                        "proxy_bypass": "1",
+                        "tcpcca": "bbr",
+                    }
+                },
+                "firewall": {
+                    "@defaults[0]": { "flow_offloading": "1", "flow_offloading_hw": "1", "fullcone": "1", "fullcone6": "0" }
+                },
+                "network": { "@globals[0]": { "packet_steering": "1" } },
+                "ucitrack": {},
+            }
+            out = self.run_core_harness(sys_root, store, r'''
+// 1. Multi-PPE aggregation
+let ppe = read_mtk_ppe();
+assert(ppe.available == true && ppe.ppe_count == 2 && ppe.bound == 3 && ppe.total == 4);
+
+// 2. Numbered /etc/modules.d/50-mt7915e discovery & non-destructive persistence
+let wed = find_wed_info();
+assert(wed != null && wed.conf_path == '/etc/modules.d/50-mt7915e' && wed.boot_configured == false);
+assert(persist_wed_module_conf(wed, true) == true);
+let wed_txt = read_raw('/etc/modules.d/50-mt7915e');
+assert(index(wed_txt, 'mt76') >= 0 && index(wed_txt, 'mt7915e wed_enable=Y') >= 0);
+
+// 3. Reheal fixes crash + Review Focus #1: standalone openclash table NOT reloaded + 30s cooldown
+let rh1 = reheal_proxy_forward_rules('chain forward { ct state established,related accept }', [ 'fw4', 'openclash' ]);
+assert(rh1.skipped_cooldown == false);
+assert(length(rh1.healed) == 1 && rh1.healed[0] == 'openbox');
+assert(index(commands, '/etc/init.d/openbox restart >/dev/null 2>&1') >= 0);
+assert(index(commands, '/etc/init.d/openclash reload >/dev/null 2>&1') < 0);
+
+// Second call within 30s suppressed by cooldown
+let rh2 = reheal_proxy_forward_rules('chain forward { ct state established,related accept }', [ 'fw4' ]);
+assert(rh2.skipped_cooldown == true && length(rh2.healed) == 0);
+
+// Clear cooldown stamp -> missing standalone openclash table + missing utun triggers openclash reload
+remove_file('/tmp/zwrt-turboacc-reheal.ts');
+let rh3 = reheal_proxy_forward_rules('chain forward { iifname "openbox-tun" accept }', [ 'fw4' ]);
+assert(length(rh3.healed) == 1 && rh3.healed[0] == 'openclash');
+assert(index(commands, '/etc/init.d/openclash reload >/dev/null 2>&1') >= 0);
+
+// 4. Expanded bypass_targets formats + dscp:be -> cs0 + strict validation
+let bp = parse_bypass_targets('240e::/32, AA:BB:CC:DD:EE:01, dscp:be, dscp:ef, iface:wg0', false);
+assert(bp.ok == true);
+let joined = join('\n', bp.rules);
+assert(index(joined, 'meta l4proto { tcp, udp } ip6 saddr 240e::/32 counter accept') >= 0);
+assert(index(joined, 'meta l4proto { tcp, udp } ether saddr aa:bb:cc:dd:ee:01 counter accept') >= 0);
+assert(index(joined, 'meta l4proto { tcp, udp } ip dscp cs0 counter accept') >= 0);
+assert(index(joined, 'meta l4proto { tcp, udp } ip6 dscp ef counter accept') >= 0);
+assert(index(joined, 'meta l4proto { tcp, udp } iifname "wg0" counter accept') >= 0);
+assert(index(joined, 'meta l4proto { tcp, udp } oifname "wg0" counter accept') >= 0);
+assert(parse_bypass_targets('240e:::1', false).ok == false);
+assert(parse_bypass_targets('1:2:3:4:5:6:7:8:9', false).ok == false);
+assert(parse_bypass_targets('dscp:99', false).ok == false);
+assert(parse_bypass_targets('iface:bad;id', false).ok == false);
+
+// 5. Template-aware placement: upstream ruleset.uc -> ruleset-post with meta l4proto { tcp, udp }
+let caps_up = fw4_caps();
+assert(caps_up.chain_pre_before_offload == false);
+sync_proxy_bypass_include(true, '192.168.1.50', caps_up);
+let rp = read_raw('/usr/share/nftables.d/ruleset-post/90-zwrt-turboacc-proxy-bypass.nft');
+assert(rp != null && index(rp, 'meta l4proto { tcp, udp } ct mark != 0 counter accept') >= 0);
+assert(index(rp, 'ip saddr 192.168.1.50') < index(rp, 'ct mark != 0'), 'custom rules inserted before proxy marks so final nft order puts proxy marks first');
+assert(!has_path('/usr/share/nftables.d/chain-pre/forward/90-zwrt-turboacc-proxy-bypass.nft'));
+
+// Custom fw4 template where chain-prepend precedes flow offload @ft -> chain-pre/forward bare rules & legacy cleanup
+write_text('/usr/share/firewall4/templates/ruleset.uc',
+	"chain forward {\n" +
+	"  {% fw4.includes('chain-prepend', 'forward') %}\n" +
+	"  meta l4proto { tcp, udp } flow offload @ft;\n" +
+	"  ct state established,related accept\n" +
+	"}\n");
+let caps_cp = fw4_caps();
+assert(caps_cp.chain_pre_before_offload == true);
+sync_proxy_bypass_include(true, '192.168.1.50', caps_cp);
+let cp = read_raw('/usr/share/nftables.d/chain-pre/forward/90-zwrt-turboacc-proxy-bypass.nft');
+assert(cp != null && index(cp, 'insert rule') < 0 && index(cp, 'ct state established,related meta l4proto { tcp, udp } ct mark != 0 counter accept') >= 0);
+assert(!has_path('/usr/share/nftables.d/ruleset-post/90-zwrt-turboacc-proxy-bypass.nft'));
+
+print('v180 features verified\n');
+''')
+            self.assertIn("v180 features verified", out)
 
 
 if __name__ == "__main__":

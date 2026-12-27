@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # ZWRT TurboACC — auto-rebind fw4 flowtable when an UP interface is missing after Wi-Fi/5G reconnect.
 
-[ "$ACTION" = "ifup" ] || [ "$ACTION" = "ifupdate" ] || exit 0
-[ "$INTERFACE" = "loopback" ] && exit 0
+[ "${ACTION:-}" = "ifup" ] || [ "${ACTION:-}" = "ifupdate" ] || exit 0
+[ "${INTERFACE:-}" = "loopback" ] && exit 0
 
 AUTO_REBIND="$(uci -q get turboacc.config.ft_auto_rebind)"
 [ "$AUTO_REBIND" = "1" ] || exit 0
@@ -11,27 +11,65 @@ AUTO_REBIND="$(uci -q get turboacc.config.ft_auto_rebind)"
 FASTPATH="$(uci -q get turboacc.config.fastpath)"
 [ "$FASTPATH" = "flow_offloading" ] || exit 0
 
-[ -f /var/run/fw4.state ] || exit 0
+FW_STATE="${ZWRT_TA_FW_STATE:-/var/run/fw4.state}"
+[ -f "$FW_STATE" ] || exit 0
+
+FW_CMD="${ZWRT_TA_FW_CMD:-/etc/init.d/firewall}"
+LOCK_DIR="${ZWRT_TA_FT_LOCK_DIR:-/var/lock}"
+STAMP="${ZWRT_TA_FT_STAMP:-/tmp/zwrt-turboacc-ft-rebind.ts}"
+REBIND_DELAY="${ZWRT_TA_FT_DELAY:-2}"
+mkdir -p "$LOCK_DIR" 2>/dev/null || true
 
 # If DEVICE is known and already present in fw4 flowtable ft, skip reload
-if [ -n "$DEVICE" ] && command -v nft >/dev/null 2>&1; then
+if [ -n "${DEVICE:-}" ] && command -v nft >/dev/null 2>&1; then
 	if nft list flowtable inet fw4 ft 2>/dev/null | grep -Fq "\"$DEVICE\""; then
 		exit 0
 	fi
 fi
 
-# 15-second debounce to prevent reload storms during multi-interface boot/reconnect
-STAMP="/tmp/zwrt-turboacc-ft-rebind.ts"
+# Atomic 15-second debounce guarded by flock (fallback atomic mkdir lockdir)
+STAMP_LOCK="${LOCK_DIR}/zwrt-turboacc-ft.lock"
+RELOAD_LOCK="${LOCK_DIR}/zwrt-turboacc-ft-reload.lock"
+SHOULD_RELOAD=0
 NOW="$(date +%s 2>/dev/null || echo 0)"
-LAST="$(cat "$STAMP" 2>/dev/null || echo 0)"
-if [ "$NOW" -gt 0 ] && [ $((NOW - LAST)) -lt 15 ]; then
-	exit 0
+
+if command -v flock >/dev/null 2>&1; then
+	exec 9>"$STAMP_LOCK"
+	if flock -x 9; then
+		LAST="$(cat "$STAMP" 2>/dev/null || echo 0)"
+		if [ "$NOW" -le 0 ] || [ $((NOW - LAST)) -ge 15 ]; then
+			printf '%s\n' "$NOW" > "$STAMP"
+			SHOULD_RELOAD=1
+		fi
+		flock -u 9
+	fi
+	exec 9>&-
+else
+	FALLBACK_DIR="${STAMP_LOCK}.d"
+	if mkdir "$FALLBACK_DIR" 2>/dev/null; then
+		LAST="$(cat "$STAMP" 2>/dev/null || echo 0)"
+		if [ "$NOW" -le 0 ] || [ $((NOW - LAST)) -ge 15 ]; then
+			printf '%s\n' "$NOW" > "$STAMP"
+			SHOULD_RELOAD=1
+		fi
+		rmdir "$FALLBACK_DIR" 2>/dev/null || true
+	fi
 fi
-printf '%s\n' "$NOW" > "$STAMP"
+
+[ "$SHOULD_RELOAD" = "1" ] || exit 0
 
 (
-	sleep 2
-	/etc/init.d/firewall reload >/dev/null 2>&1
-) &
+	[ "$REBIND_DELAY" -gt 0 ] 2>/dev/null && sleep "$REBIND_DELAY"
+	if [ -n "${DEVICE:-}" ] && command -v nft >/dev/null 2>&1; then
+		if nft list flowtable inet fw4 ft 2>/dev/null | grep -Fq "\"$DEVICE\""; then
+			exit 0
+		fi
+	fi
+	if command -v flock >/dev/null 2>&1; then
+		flock -x "$RELOAD_LOCK" "$FW_CMD" reload >/dev/null 2>&1
+	else
+		"$FW_CMD" reload >/dev/null 2>&1
+	fi
+) 9>&- &
 
 exit 0

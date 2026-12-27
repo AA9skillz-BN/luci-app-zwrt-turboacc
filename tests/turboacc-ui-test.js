@@ -20,6 +20,9 @@ assert(!source.includes('#333') && !source.includes('#e6e6e6'), 'overview.js mus
 assert(source.includes("'require ui';"), 'overview.js must require LuCI ui');
 assert(source.includes('ui.showModal('), 'overview.js must use ui.showModal for reset confirmation');
 assert(source.includes('luci.zwrt_turboacc'), 'overview.js must invoke luci.zwrt_turboacc');
+assert(source.includes('?v=1.8.0'), 'overview.js must reference CSS cache-buster ?v=1.8.0');
+assert(source.includes('dscp:ef'), 'overview.js bypass placeholder must mention dscp:ef');
+assert(source.includes('IPv6'), 'overview.js bypass placeholder must mention IPv6');
 
 const fixtureSummary = {
 	version: '1.1.0',
@@ -71,7 +74,7 @@ const fixtureSummary = {
 		wed_kernel: false,
 		wed_boot: false,
 		wed_reboot_required: false,
-		mtk_ppe: { available: true, bound: 42, total: 128 },
+		mtk_ppe: { available: true, bound: 42, total: 128, ppe_count: 2 },
 		bridger: { installed: false, running: false },
 		irqbalance: { installed: true, enabled: true, running: true },
 		packet_steering: '1',
@@ -130,7 +133,7 @@ const fixtureSummary = {
 			{ name: 'eth2', driver: 'cdc_ncm', hw_capable: false }
 		],
 		proxy_bypass_live: true,
-		mtk_ppe: { available: true, bound: 42, total: 128 },
+		mtk_ppe: { available: true, bound: 42, total: 128, ppe_count: 2 },
 		bridger: { installed: false, running: false },
 		irqbalance: { installed: true, enabled: true, running: true }
 	}
@@ -281,6 +284,10 @@ assert.deepStrictEqual(Array.from(helpers.availableEngines({ offloading: true, e
 	// Diagnostics tab includes link to ZWRT nftables flow chart
 	const flowLink = findAll(root, function(n) { return n.tagName === 'A' && n.textContent.indexOf('nftables 流向图') >= 0; })[0];
 	assert(flowLink && flowLink.attrs.href === '/cgi-bin/luci/admin/status/nftables', 'diagnostics must link to admin/status/nftables');
+
+	// Multi-PPE count badge
+	const ppePill = findAll(root, function(n) { return n.textContent && n.textContent.indexOf('MTK PPE (2x)') >= 0; })[0];
+	assert(ppePill, 'multi-PPE hardware stack pill must render (2x) when ppe_count > 1');
 
 	// Reset defaults must confirm via ui.showModal before invoking RPC
 	const resetBtn = findAll(root, function(n) { return n.tagName === 'BUTTON' && n.textContent === '恢复出厂默认'; })[0];

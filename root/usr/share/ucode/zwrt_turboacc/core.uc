@@ -10,7 +10,7 @@
 import * as fs from 'fs';
 import * as uci from 'uci';
 
-export const VERSION = '1.7.0';
+export const VERSION = '1.8.0';
 const CONFIG = 'turboacc';
 const SECTION = 'config';
 const FWCONFIG = 'firewall';
@@ -32,6 +32,19 @@ const WED_MODULES = [ 'mt7915e', 'mt7996e' ];
 const SYSCTL_CONF = '/etc/sysctl.d/90-zwrt-turboacc.conf';
 const PROXY_BYPASS_DIR = '/usr/share/nftables.d/ruleset-post';
 const PROXY_BYPASS_NFT = PROXY_BYPASS_DIR + '/90-zwrt-turboacc-proxy-bypass.nft';
+const PROXY_BYPASS_CHAIN_PRE_DIR = '/usr/share/nftables.d/chain-pre/forward';
+const PROXY_BYPASS_CHAIN_PRE = PROXY_BYPASS_CHAIN_PRE_DIR + '/90-zwrt-turboacc-proxy-bypass.nft';
+const REHEAL_STAMP = '/tmp/zwrt-turboacc-reheal.ts';
+const DSCP_MAP = {
+	be: 'cs0',
+	cs0: 'cs0', cs1: 'cs1', cs2: 'cs2', cs3: 'cs3',
+	cs4: 'cs4', cs5: 'cs5', cs6: 'cs6', cs7: 'cs7',
+	af11: 'af11', af12: 'af12', af13: 'af13',
+	af21: 'af21', af22: 'af22', af23: 'af23',
+	af31: 'af31', af32: 'af32', af33: 'af33',
+	af41: 'af41', af42: 'af42', af43: 'af43',
+	ef: 'ef'
+};
 
 const HW_COMPAT = /(mediatek,mt(7621|7622|7623|7629|7981|7986|7988|2701)|qcom,ipq(40|60|80|95)|marvell,armada|airoha,(en|an)[0-9])/;
 const MTK_COMPAT = /mediatek,mt(7621|7622|7623|7629|7981|7986|7988|2701)/;
@@ -218,7 +231,8 @@ export function fw4_caps() {
 		fullcone6: false,
 		tcpcca: false,
 		hnat_mode: false,
-		ruleset_post_includes: false
+		ruleset_post_includes: false,
+		chain_pre_before_offload: false
 	};
 
 	if (src == null)
@@ -233,6 +247,23 @@ export function fw4_caps() {
 	caps.tcpcca = match(src, /tcpcca\s*:\s*\[\s*"string"/) != null;
 	caps.hnat_mode = match(src, /flow_offloading\s*==\s*"3"/) != null;
 	caps.ruleset_post_includes = (index(src, 'ruleset-post') >= 0) || has_path('/usr/share/nftables.d');
+
+	let ruleset_src = read_raw('/usr/share/firewall4/templates/ruleset.uc');
+	if (ruleset_src != null) {
+		let fwd_pos = index(ruleset_src, 'chain forward');
+		if (fwd_pos >= 0) {
+			let fwd_slice = substr(ruleset_src, fwd_pos, 1200);
+			let close_pos = index(fwd_slice, '\n\t}');
+			if (close_pos < 0)
+				close_pos = index(fwd_slice, '\n}');
+			if (close_pos > 0)
+				fwd_slice = substr(fwd_slice, 0, close_pos);
+			let cp_pos = index(fwd_slice, 'chain-prepend');
+			let ft_pos = index(fwd_slice, 'flow offload @ft');
+			if (cp_pos >= 0 && ft_pos >= 0 && cp_pos < ft_pos)
+				caps.chain_pre_before_offload = true;
+		}
+	}
 
 	return caps;
 }
@@ -290,13 +321,38 @@ function hnat_enabled() {
 	return value == '1' || value == 'enabled' || value == 'y' || value == 'yes';
 }
 
+function find_wed_conf_path(mod) {
+	let exact = '/etc/modules.d/' + mod;
+	if (has_path(exact))
+		return exact;
+	let entries = fs.lsdir(sp('/etc/modules.d')) || [];
+	let sorted = sort(entries);
+	let num_re = regexp('^[0-9]+-' + mod + '$');
+	for (let name in sorted) {
+		if (match(name, num_re))
+			return '/etc/modules.d/' + name;
+	}
+	let line_re = regexp('^\\s*' + mod + '(\\s|$)');
+	for (let name in sorted) {
+		let p = '/etc/modules.d/' + name;
+		let raw = read_raw(p);
+		if (raw == null)
+			continue;
+		for (let ln in split(raw, '\n')) {
+			if (match(ln, line_re))
+				return p;
+		}
+	}
+	return has_path('/etc/modules.d') ? exact : null;
+}
+
 function find_wed_info() {
 	for (let mod in WED_MODULES) {
 		let param_path = '/sys/module/' + mod + '/parameters/wed_enable';
 		if (has_path(param_path)) {
-			let mod_conf = '/etc/modules.d/' + mod;
+			let mod_conf = find_wed_conf_path(mod);
 			let cur = read_text(param_path);
-			let boot_txt = read_text(mod_conf);
+			let boot_txt = mod_conf ? read_text(mod_conf) : null;
 			let boot_val = null;
 			if (boot_txt != null) {
 				let bm = match(boot_txt, /wed_enable=([YyNn01])/);
@@ -312,7 +368,7 @@ function find_wed_info() {
 			return {
 				module: mod,
 				param_path: param_path,
-				conf_path: has_path(mod_conf) ? mod_conf : null,
+				conf_path: mod_conf,
 				kernel_value: cur,
 				kernel_enabled: boolval(cur),
 				boot_actual_enabled: boolval(boot_actual),
@@ -327,9 +383,9 @@ function persist_wed_module_conf(wed, enabled) {
 	if (!wed || !wed.conf_path)
 		return false;
 	let raw = read_raw(wed.conf_path);
-	if (raw == null)
-		return false;
 	let want = enabled ? 'Y' : 'N';
+	if (raw == null)
+		return write_text(wed.conf_path, wed.module + ' wed_enable=' + want + '\n');
 	let out = [];
 	let matched = false;
 	for (let line in split(trim(raw), '\n')) {
@@ -805,14 +861,7 @@ export function detect_missing_flowtable_devices(ft_devices) {
 }
 
 export function read_mtk_ppe() {
-	let paths = [
-		'/sys/kernel/debug/mtk_ppe/entries',
-		'/sys/kernel/debug/ppe0/entries'
-	];
-	for (let p in paths) {
-		let raw = read_raw(p);
-		if (raw == null)
-			continue;
+	function count_entries(raw) {
 		let total = 0;
 		let bound = 0;
 		for (let line in split(raw, '\n')) {
@@ -823,9 +872,36 @@ export function read_mtk_ppe() {
 			if (match(s, /\bBND\b/))
 				bound++;
 		}
-		return { available: true, path: p, bound: bound, total: total };
+		return { bound: bound, total: total };
 	}
-	return { available: false, path: null, bound: 0, total: 0 };
+
+	let single_path = '/sys/kernel/debug/mtk_ppe/entries';
+	let single_raw = read_raw(single_path);
+	if (single_raw != null) {
+		let c = count_entries(single_raw);
+		return { available: true, path: single_path, paths: [ single_path ], ppe_count: 1, bound: c.bound, total: c.total };
+	}
+
+	let paths = [];
+	let total = 0;
+	let bound = 0;
+	for (let p in [
+		'/sys/kernel/debug/ppe0/entries',
+		'/sys/kernel/debug/ppe1/entries',
+		'/sys/kernel/debug/ppe2/entries',
+		'/sys/kernel/debug/ppe3/entries'
+	]) {
+		let raw = read_raw(p);
+		if (raw == null)
+			continue;
+		let c = count_entries(raw);
+		push(paths, p);
+		bound += c.bound;
+		total += c.total;
+	}
+	if (length(paths) > 0)
+		return { available: true, path: paths[0], paths: paths, ppe_count: length(paths), bound: bound, total: total };
+	return { available: false, path: null, paths: [], ppe_count: 0, bound: 0, total: 0 };
 }
 
 function pid_running(pid_file, comm_name) {
@@ -1261,11 +1337,45 @@ function desired_firewall(engine, settings, caps, features) {
 	return desired;
 }
 
-export function parse_bypass_targets(raw) {
+function is_valid_ipv6_cidr(tok) {
+	let slash = index(tok, '/');
+	let addr = slash >= 0 ? substr(tok, 0, slash) : tok;
+	if (slash >= 0) {
+		let pfx_s = substr(tok, slash + 1);
+		if (!match(pfx_s, /^[0-9]{1,3}$/))
+			return false;
+		let pfx = int(pfx_s);
+		if (pfx < 1 || pfx > 128)
+			return false;
+	}
+	if (addr == '::' || index(addr, ':') < 0 || !match(addr, /^[0-9a-f:]+$/))
+		return false;
+	if (index(addr, ':::') >= 0)
+		return false;
+	let halves = split(addr, '::');
+	if (length(halves) > 2)
+		return false;
+	let groups = 0;
+	for (let h in halves) {
+		if (h == '')
+			continue;
+		for (let g in split(h, ':')) {
+			if (!match(g, /^[0-9a-f]{1,4}$/))
+				return false;
+			groups++;
+		}
+	}
+	if (length(halves) == 2)
+		return groups < 8;
+	return groups == 8;
+}
+
+export function parse_bypass_targets(raw, bare_mode) {
 	let text = trim('' + (raw ?? ''));
 	if (length(text) == 0)
 		return { ok: true, rules: [], tokens: [], normalized: '' };
 
+	let pfx_cmd = bare_mode ? '' : 'insert rule inet fw4 forward ';
 	let parts = split(text, /[,\s;]+/);
 	let tokens = [];
 	let rules = [];
@@ -1289,12 +1399,55 @@ export function parse_bypass_targets(raw) {
 				return { ok: false, error: '无效的 IPv4 / CIDR 地址：' + tok };
 			seen[tok] = true;
 			push(tokens, tok);
-			push(rules, 'insert rule inet fw4 forward ct state established,related ip saddr ' + tok + ' accept comment "!zwrt-ta: Custom bypass src ' + tok + '"');
-			push(rules, 'insert rule inet fw4 forward ct state established,related ip daddr ' + tok + ' accept comment "!zwrt-ta: Custom bypass dst ' + tok + '"');
+			push(rules, pfx_cmd + 'ct state established,related meta l4proto { tcp, udp } ip saddr ' + tok + ' counter accept comment "!zwrt-ta: Custom bypass src ' + tok + '"');
+			push(rules, pfx_cmd + 'ct state established,related meta l4proto { tcp, udp } ip daddr ' + tok + ' counter accept comment "!zwrt-ta: Custom bypass dst ' + tok + '"');
 			continue;
 		}
 
-		// 2. tcp:port[-port] or udp:port[-port]
+		// 2. MAC address (6 hex octets, disjoint from IPv6)
+		if (match(tok, /^[0-9a-f]{2}:[0-9a-f]{2}:[0-9a-f]{2}:[0-9a-f]{2}:[0-9a-f]{2}:[0-9a-f]{2}$/)) {
+			seen[tok] = true;
+			push(tokens, tok);
+			push(rules, pfx_cmd + 'ct state established,related meta l4proto { tcp, udp } ether saddr ' + tok + ' counter accept comment "!zwrt-ta: Custom bypass mac ' + tok + '"');
+			continue;
+		}
+
+		// 3. DSCP tag (dscp:ef, dscp:cs0..cs7, dscp:af11..af43, dscp:be -> cs0, or dscp:0..63)
+		let dm = match(tok, /^dscp:([a-z0-9]+)$/);
+		if (dm) {
+			let val = DSCP_MAP[dm[1]];
+			if (!val) {
+				if (match(dm[1], /^[0-9]{1,2}$/)) {
+					let dn = int(dm[1]);
+					if (dn >= 0 && dn <= 63)
+						val = '' + dn;
+				}
+			}
+			if (!val)
+				return { ok: false, error: '无效的 DSCP 标记：' + tok + '（支持 ef、cs0-cs7、af11-af43、be 或 0-63）' };
+			let norm_dscp = 'dscp:' + val;
+			seen[tok] = true;
+			seen[norm_dscp] = true;
+			push(tokens, norm_dscp);
+			push(rules, pfx_cmd + 'ct state established,related meta l4proto { tcp, udp } ip dscp ' + val + ' counter accept comment "!zwrt-ta: Custom bypass ' + norm_dscp + '"');
+			push(rules, pfx_cmd + 'ct state established,related meta l4proto { tcp, udp } ip6 dscp ' + val + ' counter accept comment "!zwrt-ta: Custom bypass ' + norm_dscp + '"');
+			continue;
+		}
+
+		// 4. Interface name (iface:<dev> or dev:<dev>)
+		let ifm = match(tok, /^(iface|dev):([a-z0-9_.-]{1,15})$/);
+		if (ifm) {
+			let dev = ifm[2];
+			let norm_if = 'iface:' + dev;
+			seen[tok] = true;
+			seen[norm_if] = true;
+			push(tokens, norm_if);
+			push(rules, pfx_cmd + 'ct state established,related meta l4proto { tcp, udp } iifname "' + dev + '" counter accept comment "!zwrt-ta: Custom bypass in ' + dev + '"');
+			push(rules, pfx_cmd + 'ct state established,related meta l4proto { tcp, udp } oifname "' + dev + '" counter accept comment "!zwrt-ta: Custom bypass out ' + dev + '"');
+			continue;
+		}
+
+		// 5. tcp:port[-port] or udp:port[-port]
 		let pm = match(tok, /^(tcp|udp):([0-9]{1,5})(-([0-9]{1,5}))?$/);
 		if (pm) {
 			let proto = pm[1];
@@ -1305,11 +1458,11 @@ export function parse_bypass_targets(raw) {
 			let spec = p1 == p2 ? ('' + p1) : (p1 + '-' + p2);
 			seen[tok] = true;
 			push(tokens, proto + ':' + spec);
-			push(rules, 'insert rule inet fw4 forward ct state established,related ' + proto + ' dport ' + spec + ' accept comment "!zwrt-ta: Custom bypass ' + proto + ':' + spec + '"');
+			push(rules, pfx_cmd + 'ct state established,related ' + proto + ' dport ' + spec + ' counter accept comment "!zwrt-ta: Custom bypass ' + proto + ':' + spec + '"');
 			continue;
 		}
 
-		// 3. Bare port (applies to both tcp & udp)
+		// 6. Bare port (applies to both tcp & udp)
 		let bm = match(tok, /^([0-9]{1,5})$/);
 		if (bm) {
 			let p = int(bm[1]);
@@ -1317,52 +1470,137 @@ export function parse_bypass_targets(raw) {
 				return { ok: false, error: '无效的端口号：' + tok };
 			seen[tok] = true;
 			push(tokens, '' + p);
-			push(rules, 'insert rule inet fw4 forward ct state established,related tcp dport ' + p + ' accept comment "!zwrt-ta: Custom bypass tcp:' + p + '"');
-			push(rules, 'insert rule inet fw4 forward ct state established,related udp dport ' + p + ' accept comment "!zwrt-ta: Custom bypass udp:' + p + '"');
+			push(rules, pfx_cmd + 'ct state established,related tcp dport ' + p + ' counter accept comment "!zwrt-ta: Custom bypass tcp:' + p + '"');
+			push(rules, pfx_cmd + 'ct state established,related udp dport ' + p + ' counter accept comment "!zwrt-ta: Custom bypass udp:' + p + '"');
 			continue;
 		}
 
-		return { ok: false, error: '无效的旁路目标：' + tok + '（支持 IPv4/CIDR、端口号或 tcp:端口 / udp:端口-端口）' };
+		// 7. IPv6 or IPv6/CIDR
+		if (index(tok, ':') >= 0) {
+			if (!is_valid_ipv6_cidr(tok))
+				return { ok: false, error: '无效的 IPv6 / CIDR 地址：' + tok };
+			seen[tok] = true;
+			push(tokens, tok);
+			push(rules, pfx_cmd + 'ct state established,related meta l4proto { tcp, udp } ip6 saddr ' + tok + ' counter accept comment "!zwrt-ta: Custom bypass src6 ' + tok + '"');
+			push(rules, pfx_cmd + 'ct state established,related meta l4proto { tcp, udp } ip6 daddr ' + tok + ' counter accept comment "!zwrt-ta: Custom bypass dst6 ' + tok + '"');
+			continue;
+		}
+
+		return { ok: false, error: '无效的旁路目标：' + tok + '（支持 IPv4/IPv6/CIDR、MAC、端口、dscp:ef 或 iface:wg0）' };
 	}
 
 	return { ok: true, rules: rules, tokens: tokens, normalized: join(', ', tokens) };
 }
 
-function sync_proxy_bypass_include(enable_proxy_bypass, bypass_targets_raw) {
-	let parsed = parse_bypass_targets(bypass_targets_raw);
+function sync_proxy_bypass_include(enable_proxy_bypass, bypass_targets_raw, caps_override) {
+	let caps = caps_override || fw4_caps();
+	let use_chain_pre = !!(caps && caps.chain_pre_before_offload);
+	let parsed = parse_bypass_targets(bypass_targets_raw, use_chain_pre);
 	let custom_rules = parsed.ok ? parsed.rules : [];
 
-	if (!enable_proxy_bypass && length(custom_rules) == 0)
-		return remove_file(PROXY_BYPASS_NFT);
+	if (!enable_proxy_bypass && length(custom_rules) == 0) {
+		let r1 = remove_file(PROXY_BYPASS_CHAIN_PRE);
+		let r2 = remove_file(PROXY_BYPASS_NFT);
+		return r1 || r2;
+	}
 
 	let lines = [ '# Managed by ZWRT TurboACC — skip flowtable offload for proxy marks & custom targets' ];
-	if (enable_proxy_bypass) {
-		push(lines, 'insert rule inet fw4 forward ct state established,related ct mark != 0 counter accept comment "!zwrt-ta: Bypass offload for ct-marked proxy flows"');
-		push(lines, 'insert rule inet fw4 forward ct state established,related meta mark != 0 counter accept comment "!zwrt-ta: Bypass offload for meta-marked proxy flows"');
-	}
-	for (let r in custom_rules)
-		push(lines, r);
+	let target_file = use_chain_pre ? PROXY_BYPASS_CHAIN_PRE : PROXY_BYPASS_NFT;
+	let stale_file = use_chain_pre ? PROXY_BYPASS_NFT : PROXY_BYPASS_CHAIN_PRE;
 
+	if (use_chain_pre) {
+		if (enable_proxy_bypass) {
+			push(lines, 'ct state established,related meta l4proto { tcp, udp } ct mark != 0 counter accept comment "!zwrt-ta: Bypass offload for ct-marked proxy flows"');
+			push(lines, 'ct state established,related meta l4proto { tcp, udp } meta mark != 0 counter accept comment "!zwrt-ta: Bypass offload for meta-marked proxy flows"');
+		}
+		for (let r in custom_rules)
+			push(lines, r);
+	} else {
+		// insert rule prepends at index 0: emit custom rules in reverse first, then proxy mark rules last
+		for (let i = length(custom_rules) - 1; i >= 0; i--)
+			push(lines, custom_rules[i]);
+		if (enable_proxy_bypass) {
+			push(lines, 'insert rule inet fw4 forward ct state established,related meta l4proto { tcp, udp } meta mark != 0 counter accept comment "!zwrt-ta: Bypass offload for meta-marked proxy flows"');
+			push(lines, 'insert rule inet fw4 forward ct state established,related meta l4proto { tcp, udp } ct mark != 0 counter accept comment "!zwrt-ta: Bypass offload for ct-marked proxy flows"');
+		}
+	}
+
+	let stale_removed = remove_file(stale_file);
 	let content = join('\n', lines) + '\n';
-	let existing = read_raw(PROXY_BYPASS_NFT);
+	let existing = read_raw(target_file);
 	if (existing == content)
-		return false;
-	write_text(PROXY_BYPASS_NFT, content);
+		return stale_removed;
+	write_text(target_file, content);
 	return true;
 }
 
-function reheal_proxy_forward_rules() {
-	// fw4 restart 会清空由透明代理动态插入的 forward 放行规则；若 Open-Box 正在运行且放行规则丢失，自动平滑恢复
-	if (!has_path('/etc/init.d/openbox') || !has_path('/sys/class/net/openbox-tun'))
-		return false;
-	let nft = find_bin('nft');
-	if (!nft)
-		return false;
-	let fwd = run_cmd(nft + ' list chain inet fw4 forward 2>/dev/null') || '';
-	if (index(fwd, 'openbox-tun') >= 0)
-		return false;
-	system('/etc/init.d/openbox restart >/dev/null 2>&1');
-	return true;
+export function reheal_proxy_forward_rules(fwd_override, tables_override) {
+	// fw4 restart 会清空由透明代理动态插入的 forward 放行规则；仅当代理依赖 fw4 且规则缺失时平滑恢复（30s 防重入冷却）
+	let now = time();
+	let last_ts = read_int(REHEAL_STAMP);
+	if (last_ts != null && (now - last_ts) >= 0 && (now - last_ts) < 30)
+		return { healed: [], skipped_cooldown: true };
+
+	let nft = nft_bin();
+	let fwd = fwd_override;
+	if (fwd == null) {
+		if (!nft)
+			return { healed: [], skipped_cooldown: false };
+		fwd = run_out(nft + ' list chain inet fw4 forward 2>/dev/null', '/tmp/zwrt-ta-mock-forward') || '';
+	}
+
+	let tables = tables_override;
+	if (type(tables) != 'array') {
+		tables = [];
+		let tb_raw = nft ? (run_out(nft + ' list tables 2>/dev/null', '/tmp/zwrt-ta-mock-tables') || '') : '';
+		for (let ln in split(tb_raw, '\n')) {
+			let m = match(ln, /^\s*table\s+\S+\s+(\S+)/);
+			if (m)
+				push(tables, m[1]);
+		}
+	}
+
+	let healed = [];
+	if (has_path('/etc/init.d/openbox') && has_path('/sys/class/net/openbox-tun') && index(fwd, 'openbox-tun') < 0) {
+		system('/etc/init.d/openbox restart >/dev/null 2>&1');
+		push(healed, 'openbox');
+	}
+
+	let tun_proxies = [
+		{ name: 'openclash', init: '/etc/init.d/openclash', devs: [ 'utun' ], table_re: /^openclash/i },
+		{ name: 'nikki', init: '/etc/init.d/nikki', devs: [ 'Meta', 'mihomo' ], table_re: /^(nikki|mihomo)/i },
+		{ name: 'homeproxy', init: '/etc/init.d/homeproxy', devs: [ 'singtun', 'tun-proxy' ], table_re: /^(homeproxy|sing[-_]?box)/i }
+	];
+	for (let p in tun_proxies) {
+		if (!has_path(p.init))
+			continue;
+		let active_dev = null;
+		for (let d in p.devs) {
+			if (has_path('/sys/class/net/' + d)) {
+				active_dev = d;
+				break;
+			}
+		}
+		if (!active_dev)
+			continue;
+		if (index(fwd, active_dev) >= 0 || index(fwd, p.name) >= 0)
+			continue;
+		let has_own_table = false;
+		for (let tb in tables) {
+			if (match(tb, p.table_re)) {
+				has_own_table = true;
+				break;
+			}
+		}
+		if (has_own_table)
+			continue;
+		system(p.init + ' reload >/dev/null 2>&1');
+		push(healed, p.name);
+	}
+
+	if (length(healed) > 0)
+		write_text(REHEAL_STAMP, '' + now + '\n');
+	return { healed: healed, skipped_cooldown: false };
 }
 
 function commit_firewall(desired, force_reload, need_restart) {
@@ -1504,7 +1742,7 @@ export function apply(force_fw_reload) {
 
 	let bypass_want = (engine == 'flow_offloading' && settings.proxy_bypass && features.proxy_bypass);
 	let custom_bypass_want = (engine == 'flow_offloading' && features.proxy_bypass) ? settings.bypass_targets : '';
-	let bypass_changed = sync_proxy_bypass_include(bypass_want, custom_bypass_want);
+	let bypass_changed = sync_proxy_bypass_include(bypass_want, custom_bypass_want, caps);
 
 	let desired = desired_firewall(engine, settings, caps, features);
 
@@ -1534,7 +1772,7 @@ export function stop() {
 	let desired = {};
 
 	stop_engine('disabled');
-	let bypass_changed = sync_proxy_bypass_include(false, '');
+	let bypass_changed = sync_proxy_bypass_include(false, '', caps);
 	remove_file(SYSCTL_CONF);
 
 	if (caps.flow_offloading)
@@ -1712,7 +1950,8 @@ export function status(nft_override) {
 		proxy_bypass_live: nft_info.proxy_bypass_live,
 		proxy_bypass_packets: nft_info.proxy_bypass_packets || 0,
 		proxy_bypass_bytes: nft_info.proxy_bypass_bytes || 0,
-		proxy_bypass_file: has_path(PROXY_BYPASS_NFT),
+		proxy_bypass_file: has_path(PROXY_BYPASS_CHAIN_PRE) || has_path(PROXY_BYPASS_NFT),
+		proxy_bypass_mode: has_path(PROXY_BYPASS_CHAIN_PRE) ? 'chain_pre' : (has_path(PROXY_BYPASS_NFT) ? 'ruleset_post' : null),
 		fm350_ttl_bypass_live: nft_info.fm350_ttl_bypass_live,
 		fm350_ttl_dev: nft_info.fm350_ttl_dev,
 		cca: read_text('/proc/sys/net/ipv4/tcp_congestion_control'),

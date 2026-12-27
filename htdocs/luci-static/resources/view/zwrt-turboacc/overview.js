@@ -81,7 +81,7 @@ function injectCss() {
 	document.head.appendChild(E('link', {
 		'rel': 'stylesheet',
 		'data-zwrt-turboacc-css': '1',
-		'href': L.resource('view/zwrt-turboacc/overview.css') + '?v=1.7.0'
+		'href': L.resource('view/zwrt-turboacc/overview.css') + '?v=1.8.0'
 	}));
 }
 
@@ -464,7 +464,7 @@ return view.extend({
 		var inpBypassTargets = E('input', {
 			'type': 'text',
 			'class': 'zta-input',
-			'placeholder': '如 192.168.1.50, udp:443, 51820',
+			'placeholder': '如 192.168.1.50, 240e::/32, aa:bb:cc:dd:ee:01, dscp:ef, iface:wg0, udp:443',
 			'autocomplete': 'off'
 		});
 		inpBypassTargets.addEventListener('input', function() {
@@ -1360,7 +1360,7 @@ return view.extend({
 					' · 注意：开启 WED 会绕过部分 Wi-Fi AQL 队列调度，多终端延迟优先可保持关闭';
 			}
 			proxyBypassDescEl.textContent = st.proxy_bypass_live
-				? ('状态：已在 inet fw4 forward 链生效（位于 flow offload @ft 之前），自动跳过带 meta/ct mark 的代理流' +
+				? ('状态：已在 inet fw4 forward 链生效（' + (st.proxy_bypass_mode === 'chain_pre' ? 'chain-pre/forward，位于安全规则之后、流分载之前' : '位于 flow offload @ft 之前，仅作用域已建 TCP/UDP 流') + '）' +
 					(st.proxy_bypass_packets > 0 ? (' · 已保护 ' + fmtCompactNum(st.proxy_bypass_packets) + ' 个代理包') : ''))
 				: '开启后在 fw4 forward 链流分载前自动跳过带 meta/ct mark 的透明代理或策略路由连接';
 			if (ct.mem_mib || ct.recommended_max) {
@@ -1475,7 +1475,8 @@ return view.extend({
 			hwStackWall.innerHTML = '';
 			var dPpe = diag.mtk_ppe || ppe;
 			if (dPpe && dPpe.available) {
-				hwStackWall.appendChild(E('span', { 'class': 'zta-pill ' + (dPpe.bound > 0 ? 'is-ok' : 'is-info') }, 'MTK PPE 硬件流：' + (dPpe.bound || 0) + ' / ' + (dPpe.total || 0)));
+				var ppeMulti = (dPpe.ppe_count && dPpe.ppe_count > 1) ? (' (' + dPpe.ppe_count + 'x)') : '';
+				hwStackWall.appendChild(E('span', { 'class': 'zta-pill ' + (dPpe.bound > 0 ? 'is-ok' : 'is-info') }, 'MTK PPE' + ppeMulti + ' 硬件流：' + (dPpe.bound || 0) + ' / ' + (dPpe.total || 0)));
 			}
 			var dBr = diag.bridger || st.bridger;
 			if (dBr) {
