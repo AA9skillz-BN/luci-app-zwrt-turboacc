@@ -1376,7 +1376,7 @@ export function parse_bypass_targets(raw, bare_mode) {
 		return { ok: true, rules: [], tokens: [], normalized: '' };
 
 	let pfx_cmd = bare_mode ? '' : 'insert rule inet fw4 forward ';
-	let parts = split(text, /[,\s;]+/);
+	let parts = split(text, /[,; \t\r\n]+/);
 	let tokens = [];
 	let rules = [];
 	let seen = {};

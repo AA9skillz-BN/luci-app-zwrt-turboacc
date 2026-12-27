@@ -93,6 +93,7 @@ class PackageContractTests(unittest.TestCase):
         self.assertNotIn("run_cmd(", core_text, "undefined run_cmd() causes runtime crash")
         self.assertNotIn("(?:", core_text, "ucode uses POSIX ERE; PCRE non-capturing groups fail")
         self.assertNotRegex(core_text, r"/[^/\n]*(\+\?|\*\?|\?\?)[^/\n]*/", "ucode uses POSIX ERE; lazy quantifiers fail")
+        self.assertNotRegex(core_text, r"/[^/\n]*(?<!\\)\[[^\]\n]*\\[sdwSDW][^\]\n]*\][^/\n]*/", "ucode POSIX ERE treats \\s inside [...] as literal s")
 
         hp_text = (REPO / "root/etc/hotplug.d/iface/91-zwrt-turboacc-ft").read_text(encoding="utf-8")
         self.assertIn("flock", hp_text)
