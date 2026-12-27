@@ -1534,26 +1534,56 @@ function sync_proxy_bypass_include(enable_proxy_bypass, bypass_targets_raw, caps
 	return true;
 }
 
+function run_out_rc(cmd, mock_file) {
+	if (mock_file) {
+		let mocked = read_raw(mock_file);
+		if (mocked != null)
+			return { ok: true, out: mocked };
+	}
+	if (length(sys_root()) > 0)
+		return { ok: false, out: '' };
+	let fd = fs.popen(cmd + '; printf "\\n__ZWRT_RC__:%d\\n" "$?"', 'r');
+	if (!fd)
+		return { ok: false, out: '' };
+	let raw = fd.read('all') ?? '';
+	fd.close();
+	let pos = rindex(raw, '\n__ZWRT_RC__:');
+	if (pos < 0)
+		return { ok: false, out: raw };
+	let rc_s = trim(substr(raw, pos + 13));
+	let rc = match(rc_s, /^[0-9]+$/) ? int(rc_s) : 1;
+	return { ok: (rc == 0), out: substr(raw, 0, pos) };
+}
+
 export function reheal_proxy_forward_rules(fwd_override, tables_override) {
-	// fw4 restart 会清空由透明代理动态插入的 forward 放行规则；仅当代理依赖 fw4 且规则缺失时平滑恢复（30s 防重入冷却）
+	// fw4 restart 会清空由透明代理动态插入的 forward 放行规则；仅当 nft 正常且代理依赖 fw4 规则确实缺失时平滑恢复（30s 防重入冷却）
 	let now = time();
 	let last_ts = read_int(REHEAL_STAMP);
 	if (last_ts != null && (now - last_ts) >= 0 && (now - last_ts) < 30)
-		return { healed: [], skipped_cooldown: true };
+		return { healed: [], skipped_cooldown: true, skipped_nft_error: false };
 
 	let nft = nft_bin();
 	let fwd = fwd_override;
 	if (fwd == null) {
 		if (!nft)
-			return { healed: [], skipped_cooldown: false };
-		fwd = run_out(nft + ' list chain inet fw4 forward 2>/dev/null', '/tmp/zwrt-ta-mock-forward') || '';
+			return { healed: [], skipped_cooldown: false, skipped_nft_error: true };
+		let fwd_res = run_out_rc(nft + ' list chain inet fw4 forward 2>/dev/null', '/tmp/zwrt-ta-mock-forward');
+		if (!fwd_res.ok)
+			return { healed: [], skipped_cooldown: false, skipped_nft_error: true };
+		fwd = fwd_res.out || '';
 	}
+	if (index(fwd, 'chain forward') < 0)
+		return { healed: [], skipped_cooldown: false, skipped_nft_error: true };
 
 	let tables = tables_override;
 	if (type(tables) != 'array') {
 		tables = [];
-		let tb_raw = nft ? (run_out(nft + ' list tables 2>/dev/null', '/tmp/zwrt-ta-mock-tables') || '') : '';
-		for (let ln in split(tb_raw, '\n')) {
+		if (!nft)
+			return { healed: [], skipped_cooldown: false, skipped_nft_error: true };
+		let tb_res = run_out_rc(nft + ' list tables 2>/dev/null', '/tmp/zwrt-ta-mock-tables');
+		if (!tb_res.ok)
+			return { healed: [], skipped_cooldown: false, skipped_nft_error: true };
+		for (let ln in split(tb_res.out || '', '\n')) {
 			let m = match(ln, /^\s*table\s+\S+\s+(\S+)/);
 			if (m)
 				push(tables, m[1]);
@@ -1600,7 +1630,7 @@ export function reheal_proxy_forward_rules(fwd_override, tables_override) {
 
 	if (length(healed) > 0)
 		write_text(REHEAL_STAMP, '' + now + '\n');
-	return { healed: healed, skipped_cooldown: false };
+	return { healed: healed, skipped_cooldown: false, skipped_nft_error: false };
 }
 
 function commit_firewall(desired, force_reload, need_restart) {

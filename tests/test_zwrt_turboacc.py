@@ -92,6 +92,7 @@ class PackageContractTests(unittest.TestCase):
         self.assertNotIn("find_bin(", core_text, "undefined find_bin() causes runtime crash")
         self.assertNotIn("run_cmd(", core_text, "undefined run_cmd() causes runtime crash")
         self.assertNotIn("(?:", core_text, "ucode uses POSIX ERE; PCRE non-capturing groups fail")
+        self.assertNotRegex(core_text, r"/[^/\n]*(\+\?|\*\?|\?\?)[^/\n]*/", "ucode uses POSIX ERE; lazy quantifiers fail")
 
         hp_text = (REPO / "root/etc/hotplug.d/iface/91-zwrt-turboacc-ft").read_text(encoding="utf-8")
         self.assertIn("flock", hp_text)
@@ -159,6 +160,27 @@ class PackageContractTests(unittest.TestCase):
             self.assertTrue(fw_log.exists(), "missing device must trigger firewall reload")
             lines = [ln for ln in fw_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
             self.assertEqual(lines, ["reload"], f"debounce must collapse duplicate triggers: {lines}")
+
+            # Important #8: empty stamp & backward NTP clock jump (future timestamp) must NOT error or stall
+            write_lf(td / "rebind.ts", "")
+            fw_log.unlink()
+            r_empty = subprocess.run(["sh", hp], env=dict(base_env, ACTION="ifup", INTERFACE="wlan0", DEVICE="phy0-ap0"), capture_output=True, text=True)
+            self.assertEqual(r_empty.returncode, 0, r_empty.stderr)
+            for _ in range(25):
+                if fw_log.exists() and fw_log.read_text(encoding="utf-8").strip():
+                    break
+                _t.sleep(0.05)
+            self.assertTrue(fw_log.exists(), "empty stamp file must not crash or suppress reload")
+
+            write_lf(td / "rebind.ts", "4102444800\n")
+            fw_log.unlink()
+            r_back = subprocess.run(["sh", hp], env=dict(base_env, ACTION="ifup", INTERFACE="wlan0", DEVICE="phy0-ap0"), capture_output=True, text=True)
+            self.assertEqual(r_back.returncode, 0, r_back.stderr)
+            for _ in range(25):
+                if fw_log.exists() and fw_log.read_text(encoding="utf-8").strip():
+                    break
+                _t.sleep(0.05)
+            self.assertTrue(fw_log.exists(), "backward clock jump (now < last) must not stall reload")
 
 
 @unittest.skipUnless(UCODE, "ucode runtime required (installed by CI)")
@@ -568,6 +590,13 @@ remove_file('/tmp/zwrt-turboacc-reheal.ts');
 let rh3 = reheal_proxy_forward_rules('chain forward { iifname "openbox-tun" accept }', [ 'fw4' ]);
 assert(length(rh3.healed) == 1 && rh3.healed[0] == 'openclash');
 assert(index(commands, '/etc/init.d/openclash reload >/dev/null 2>&1') >= 0);
+
+// Important #12: failed/empty nft output must NOT trigger false proxy restarts/reloads
+remove_file('/tmp/zwrt-turboacc-reheal.ts');
+let cmd_cnt_before = length(commands);
+let rh_err = reheal_proxy_forward_rules('', []);
+assert(rh_err.skipped_nft_error == true && length(rh_err.healed) == 0);
+assert(length(commands) == cmd_cnt_before);
 
 // 4. Expanded bypass_targets formats + dscp:be -> cs0 + strict validation
 let bp = parse_bypass_targets('240e::/32, AA:BB:CC:DD:EE:01, dscp:be, dscp:ef, iface:wg0', false);

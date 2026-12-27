@@ -36,8 +36,11 @@ NOW="$(date +%s 2>/dev/null || echo 0)"
 if command -v flock >/dev/null 2>&1; then
 	exec 9>"$STAMP_LOCK"
 	if flock -x 9; then
-		LAST="$(cat "$STAMP" 2>/dev/null || echo 0)"
-		if [ "$NOW" -le 0 ] || [ $((NOW - LAST)) -ge 15 ]; then
+		LAST="$(cat "$STAMP" 2>/dev/null || true)"
+		case "$LAST" in
+			""|*[!0-9]*) LAST=0 ;;
+		esac
+		if [ "$NOW" -le 0 ] || [ "$NOW" -lt "$LAST" ] || [ $((NOW - LAST)) -ge 15 ]; then
 			printf '%s\n' "$NOW" > "$STAMP"
 			SHOULD_RELOAD=1
 		fi
@@ -47,8 +50,11 @@ if command -v flock >/dev/null 2>&1; then
 else
 	FALLBACK_DIR="${STAMP_LOCK}.d"
 	if mkdir "$FALLBACK_DIR" 2>/dev/null; then
-		LAST="$(cat "$STAMP" 2>/dev/null || echo 0)"
-		if [ "$NOW" -le 0 ] || [ $((NOW - LAST)) -ge 15 ]; then
+		LAST="$(cat "$STAMP" 2>/dev/null || true)"
+		case "$LAST" in
+			""|*[!0-9]*) LAST=0 ;;
+		esac
+		if [ "$NOW" -le 0 ] || [ "$NOW" -lt "$LAST" ] || [ $((NOW - LAST)) -ge 15 ]; then
 			printf '%s\n' "$NOW" > "$STAMP"
 			SHOULD_RELOAD=1
 		fi
